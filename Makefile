@@ -5,6 +5,10 @@ WASM := internal/wasm/psychoscript.wasm
 wasm:
 	# Normalize standard library paths whether or not rust-src is installed.
 	cd internal/bridge && \
+		host="$$(rustc -vV | awk '/^host:/ {print $$2}')" && \
+		if [ "$$host" != x86_64-unknown-linux-gnu ]; then \
+			echo "Building on $$host for local testing. Use Linux x86-64 for release artifacts (see docs/wasm.md)." >&2; \
+		fi && \
 		src="$$(rustc --print sysroot)/lib/rustlib/src/rust" && \
 		rev="$$(rustc -vV | awk '/^commit-hash:/ {print $$2}')" && \
 		RUSTFLAGS="-C link-arg=-zstack-size=2097152 -C link-arg=--export=__stack_pointer \
