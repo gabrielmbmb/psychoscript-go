@@ -1,0 +1,102 @@
+package wasm
+
+import (
+	"encoding/json/jsontext"
+	"errors"
+	"strings"
+	"testing"
+)
+
+func resolve(id uint64, v jsontext.Value) Request {
+	var replies Replies
+	replies.Add(id, v, 32)
+	return replies.Request()
+}
+
+func TestEncode(t *testing.T) {
+	for _, tc := range []struct {
+		req  Request
+		want string
+	}{
+		{Request{}, `"poll"`},
+		{resolve(1, nil), `{"resolve":[{"error":{"id":"1"}}]}`},
+		{resolve(2, jsontext.Value("null")), `{"resolve":[{"ok":{"id":"2","value":null}}]}`},
+	} {
+		frame, err := tc.req.encode()
+		got := make([]byte, frame.size())
+		frame.copyTo(got)
+		if err != nil || string(got) != tc.want {
+			t.Errorf("encode: got %s, %v; want %s", got, err, tc.want)
+		}
+	}
+}
+
+func TestDecodeOwnsResponse(t *testing.T) {
+	// The guest may overwrite the entire frame as soon as decode returns.
+	pending := []byte(`{"status":"waiting","calls":[{"id":"12","name":"read","arg":{"key":"text"}}]}`)
+	done := []byte(`{"status":"done","value":[42],"logs":["hello"]}`)
+	var scratch Response
+	p, err := scratch.decode(pending)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, err := scratch.decode(done)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A second terminal frame must neither overwrite d's raw bytes nor
+	// inherit omitted fields from it.
+	next, err := scratch.decode([]byte(`{"status":"done","value":[13]}`))
+	if err != nil || string(next.Value) != "[13]" || next.Logs != nil {
+		t.Fatalf("stale response: %+v, %v", next, err)
+	}
+	clear(pending)
+	clear(done)
+	c := p.Calls[0]
+	if p.Status != Waiting || c.ID != 12 || c.Name != "read" || string(c.Arg) != `{"key":"text"}` ||
+		d.Status != Done || string(d.Value) != "[42]" || d.Logs[0] != "hello" {
+		t.Fatal("decoded response aliases guest memory")
+	}
+}
+
+func TestInvalidResponse(t *testing.T) {
+	var scratch Response
+	for _, input := range []string{
+		"", "{}", `{"status":"other"}`,
+		`{"status":"failed","error":{"kind":"fake"}}`,
+		`{"status":"compiled","calls":[]}`, `{"status":"compiled","value":42}`,
+		`{"status":"waiting","calls":[{"id":"1","name":"x"}]}`,
+		`{"status":"waiting","calls":[{"id":"0","name":"x","arg":1}]}`,
+		`{"status":"waiting","calls":[{"id":"-1","name":"x","arg":1}]}`,
+		`{"status":"waiting","calls":[{"id":"2\"","name":"x","arg":1}]}`,
+		`{"status":"done"}`,
+		`{"status":"ready","calls":[],"value":null}`,
+		`{"status":"done","value":2}{}`,
+		`{"status":"done","value":2,"value":3}`,
+		`{"status":"done","value":1,"unknown":true}`,
+		`{"Status":"done","value":1}`,
+		strings.Repeat("x", FrameLimit+1),
+	} {
+		if _, err := scratch.decode([]byte(input)); !errors.Is(err, ErrProtocol) {
+			t.Errorf("expected protocol error for %.80q, got %v", input, err)
+		}
+	}
+}
+
+func FuzzDecode(f *testing.F) {
+	for _, frame := range []string{
+		`{"status":"done","value":null}`,
+		`{"status":"waiting","calls":[{"name":"f","id":"1","arg":1}]}`,
+		`{"status":"failed","error":{"kind":"trap"}}`,
+		`"\ud800\udc00"`, `null`,
+	} {
+		f.Add([]byte(frame))
+	}
+	f.Fuzz(func(t *testing.T, frame []byte) {
+		var scratch Response
+		res, err := scratch.decode(frame)
+		if err == nil && (!jsontext.Value(frame).IsValid() || res.Status == "") {
+			t.Fatal("accepted malformed frame")
+		}
+	})
+}

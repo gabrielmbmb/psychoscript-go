@@ -1,0 +1,100 @@
+# psychoscript pull ABI
+
+One anonymous WASI instance, one owner goroutine, one program. The guest exposes registered names on the JavaScript `host` object. It never imports a Go callback or accepts another start. No instance reuse, reentrancy, shared memory or snapshot serialization.
+
+## Transport
+
+| Export | Contract |
+| --- | --- |
+| `memory` | WASM32 linear memory |
+| `__stack_pointer` | wasm32 stack boundary at rest; the only mutable WASM global |
+| `ps_abi_version() -> i32` | must match the [host compatibility check](../internal/wasm/boot.go) |
+| `ps_bootstrap() -> i64` | initialize the built-ins and return the packed initial input region |
+| `ps_reserve(len: i32) -> i32` | grow the input slot if necessary and return its current address |
+| `ps_exchange(len: i32) -> i64` | consume the first `len` bytes of the input slot and return the packed response region |
+
+Addresses and lengths are unsigned. Regions are packed as `(u64(ptr) << 32) | len`; zero is failure. Frames are UTF-8 JSON, 1–1,048,576 bytes each including any whitespace. No NUL terminator. The guest owns two disjoint vectors. Go cannot supply a pointer or a capacity to Rust.
+
+### Trusted initialization
+
+`New` creates a private anonymous instance, checks ABI compatibility, and calls `ps_bootstrap` **before any execution**. Compiling the constant `0` initializes psychoscript's process-local built-in image without running a program. No caller source, credentials, callbacks or execution state are involved. This instance uses WASI's deterministic defaults and is then closed. The Go engine retains an immutable copy of the changed linear-memory suffix plus the input-slot address and size. It never saves memory from an execution.
+
+This is specific to the pinned, stack-first, non-shared WASM artifact. Heap pointers and function-table indices are guest-relative. The only mutable global, `__stack_pointer`, must be back at its original value after the call. Go skips the stack and unchanged data pages. Each execution gets a new module with its own tables, globals, real clocks and randomness. Go grows its memory through wazero, respecting the page limit, and copies in the initialized bytes. No persistent image, live VM, suspended program or writable memory is shared. On an artifact change, recheck these assumptions and run `TestReactor/boot_image`.
+
+### Compile-only images
+
+For explicit `Runtime.Compile`, a separate private module gets the built-ins image and a single `compile` request. It has no run ID or host registrations and cannot access caller clocks or randomness. Only a successful `compiled` response allows image creation. The bridge holds upstream's immutable `Compiled`, not a VM, driver or suspended program. Upstream's serializable `CompiledModule` is for synchronous modules, not the async program bodies accepted here.
+
+The engine checks the restored stack pointer and input region and finds the first non-stack page that differs from a pristine module. If the suffix starts at the same address as the built-ins, the engine compares it against the immutable built-ins and any zero-filled growth in 128-byte blocks. It packs adjacent changed blocks into at most 128 spans. A different layout, too many spans or no space savings selects a full suffix instead. Both paths copy the data into Go-owned memory before the private module closes. It can include compiler data, source, allocator scratch and the mailbox. It is not a portable bytecode format. Users cannot import or export these images. No memory from a run is ever captured.
+
+Each `Program.Execute` grows a new module through wazero and copies either the full suffix or the shared built-ins followed by the program's changed spans. No guest call occurs until reconstruction is complete. It sends `run` rather than source. The bridge uses `Code::Compiled` with that run's new runtime, providers, limits and host object. `TestReactor/compiled_image` compares every non-stack byte with an independent compilation and runs the same image twice. Recheck it along with the boot guard after changing the artifact.
+
+### Frame ownership
+
+The initial input slot holds 1,024 bytes. Go calls `ps_reserve` only if a request is larger than the current slot, then checks the new address. Go overwrites the full request, passing only its length to `ps_exchange`. The guest consumes the input synchronously and returns a separate output region. Go checks lengths, offsets, nonoverlap and read/write success. It copies decoded strings and raw JSON into Go-owned memory **before any other guest call**. Only offsets, never borrowed views, survive calls or memory growth.
+
+For a batch of replies, Go validates each successful value before including it. Values of 4 KiB or more stay in the callback's transferred slice instead of being copied to an intermediate JSON buffer. The owner counts all parts, including the envelope, against the same frame limit. It reserves first, then copies the parts in order into a single write-through view of the input slot. Callbacks never see this view. The wire format is unchanged.
+
+The caller releases the input for reuse when the exchange returns. Starting the next exchange releases the previous output; closing the module releases both slots. There are no per-frame alloc/free calls on the common path. Invalid transport, a trap or cancellation ends the instance immediately without further guest calls. Go disables default `_start` and requests only optional `_initialize` on instantiation.
+
+## Requests
+
+The Go request, response and reply encoders live in `internal/wasm/protocol.go` and `internal/wasm/replies.go`. Each exchange uses one externally tagged JSON value. Whitespace here is for readability. Call IDs are positive integers encoded as decimal strings, scoped to this execution. The guest issues them in increasing order; invalid arguments can leave gaps. Go rejects repeated or decreasing IDs without retaining an ever-growing history. Replies can arrive in any order. Go assigns the run ID; no guest field selects a run or conveys authority.
+
+```json
+{"start":{"source":"return await host.double({n:21})","run":"7","names":["double"],"limits":{"steps":5000000,"heap":33554432,"source":65536,"output":524288,"logs":65536,"depth":32,"calls":64}}}
+```
+
+```json
+{"compile":{"source":"return await host.double({n:21})","max_source_bytes":65536}}
+```
+
+```json
+{"run":{"run":"8","names":["double"],"limits":{"steps":5000000,"heap":33554432,"source":65536,"output":524288,"logs":65536,"depth":32,"calls":64}}}
+```
+
+```json
+"poll"
+```
+
+```json
+{"resolve":[{"ok":{"id":"1","value":42}}]}
+```
+
+```json
+{"resolve":[{"error":{"id":"2"}},{"ok":{"id":"3","value":null}}]}
+```
+
+A fresh reactor accepts either `start` (compile and execute) or `compile` (prepare only). `compile` returns `compiled` or `failed`, never callbacks. A compiled reactor accepts only `run`, exactly once. It rechecks source length against the execution limit. A `poll` is legal only after `ready`. A nonempty `resolve` batch is legal after `ready` or `waiting`, for previously issued, unresolved calls only. Go drains at most eight immediately available completions in receive order, without waiting to fill the batch. If the next reply would exceed the frame or remaining traffic budget it is held for the next turn, still counted as pending. The owner checks its budget before sending it. An error reply carries no private diagnostic. An unknown ID, repeated completion, bad transition, duplicate registration or malformed request fails the instance. There is no retry after a protocol failure.
+
+## Responses
+
+```json
+{"status":"compiled"}
+```
+
+```json
+{"status":"ready","calls":[]}
+```
+
+```json
+{"status":"waiting","calls":[{"id":"1","name":"double","arg":{"n":21}}]}
+```
+
+```json
+{"status":"done","value":42,"logs":[],"truncated":false}
+```
+
+```json
+{"status":"failed","error":{"kind":"compile","code":"ParseError","message":"SyntaxError: …","line":1,"column":8},"logs":[],"truncated":false}
+```
+
+The Go decoder rejects unknown fields, duplicate object keys and malformed Unicode before dispatch. Both pending states carry **new** calls only. Rust serializes each call into the pending frame once, then appends the status after the poll. The writer limits encoded bytes, including escapes and the envelope. JSON field order is not significant to the protocol. `ready` means the future woke itself and Go may poll again immediately; `waiting` requires a completion. There can be outstanding calls even with an empty `calls` array. The owner checks IDs across frames, permissions, valid arguments, byte and count budgets before enqueuing. `done` and `failed` are terminal. Logs, truncation flag, diagnostic code and location may be absent on early failures. Guest error kinds are `compile`, `js`, `host`, `budget`, `trap` and `protocol`; Go also reports context cancellation. The host does not dispatch any further work on terminal frames.
+
+## Scheduling and lifetime
+
+`Driver` pins `Program::run_async()` across exchanges and polls exactly once per exchange, outside all queue locks. The upstream wasm32 runner checks for cooperative stops (roughly 1 ms compute intervals) and wakes the parent on yield rather than moving to a worker. Compilation and some built-ins are not preemptible at that interval; wazero context interruption is the hard wall backstop. No thread sleeps, timer thread, `block_on`, or waiting in an import.
+
+Each `HostFunction::new_async` queues a call and installs a slot waker. Resolve fills slots, releases the mutex, wakes the relevant tasks and advances the same program. A pending future without a self-wake or outstanding slot fails instead of spinning. The Go owner selects between available global slots and replies, so a full pool cannot prevent receiving a completion. On `ready` it polls if neither is immediately available; on `waiting` it blocks with cancellation. Callbacks never touch the instance. The owner cancels the run on exit; late senders can always exit via the canceled context and release their slot.
+
+This is live execution, not durable suspension. Upstream `Suspender::suspend` waits for VM progress and can deadlock on the only driver. A future snapshot API would need nonblocking request/poll, actual destruction and restore tests, build compatibility checks, authenticated storage, fresh authorization and a journal of side effects.

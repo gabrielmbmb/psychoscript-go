@@ -1,0 +1,191 @@
+--- a/internal/wasm/store.go
++++ b/internal/wasm/store.go
+@@ -187,8 +187,7 @@
+ 			inst := make([]Reference, len(inits))
+ 			m.ElementInstances[i] = inst
+ 			for j, idx := range inits {
+-				initExprResults := evaluateConstExprInModuleInstance(&idx, m)
+-				inst[j] = Reference(initExprResults[0])
++				inst[j] = elementReference(&idx, m)
+ 			}
+ 		}
+ 	}
+@@ -224,8 +223,7 @@
+ 			}
+ 		} else {
+ 			for i, init := range elem.Init {
+-				initExprResults := evaluateConstExprInModuleInstance(&init, m)
+-				references[offset+uint32(i)] = Reference(initExprResults[0])
++				references[offset+uint32(i)] = elementReference(&init, m)
+ 			}
+ 		}
+ 	}
+--- a/internal/wasm/const_expr.go
++++ b/internal/wasm/const_expr.go
+@@ -219,8 +219,20 @@
+ 			return stack, typeStack[0], nil
+ 		default:
+ 			return nil, 0, fmt.Errorf("invalid opcode for const expression: 0x%x", opCode)
++		}
++	}
++}
++
++// elementReference evaluates an already validated element initializer. A
++// plain ref.func is the common case for function tables. Resolve it without
++// allocating an operand stack and a type stack for every table entry.
++func elementReference(e *ConstantExpression, m *ModuleInstance) Reference {
++	if data := e.Data; len(data) >= 3 && data[0] == OpcodeRefFunc && data[len(data)-1] == OpcodeEnd {
++		if i, n, err := leb128.LoadUint32(data[1:]); err == nil && n == uint64(len(data)-2) {
++			return m.Engine.FunctionInstanceReference(i)
+ 		}
+ 	}
++	return Reference(evaluateConstExprInModuleInstance(e, m)[0])
+ }
+ 
+ func evaluateConstExprInModuleInstance(e *ConstantExpression, m *ModuleInstance) []uint64 {
+--- a/internal/engine/wazevo/module_engine.go
++++ b/internal/engine/wazevo/module_engine.go
+@@ -23,7 +23,8 @@
+ 		parent                 *compiledModule
+ 		module                 *wasm.ModuleInstance
+ 		opaque                 moduleContextOpaque
+-		localFunctionInstances []*functionInstance
++		localFunctionInstances []functionInstance
++		fullFunctionPages      [][]functionInstance
+ 		importedFunctions      []importedFunction
+ 		listeners              []experimental.FunctionListener
+ 	}
+@@ -329,13 +330,22 @@
+ 	executable := &p.executable[p.functionOffsets[localIndex]]
+ 	typeID := m.module.TypeIDs[m.module.Source.FunctionSection[localIndex]]
+ 
+-	lf := &functionInstance{
++	// Tables hold raw addresses. Keep full pages alive and never let
++	// append move a previously published function instance. Start small
++	// for sparse tables and bound unused space in the last page.
++	if n := cap(m.localFunctionInstances); len(m.localFunctionInstances) == n {
++		if n > 0 {
++			m.fullFunctionPages = append(m.fullFunctionPages, m.localFunctionInstances)
++		}
++		m.localFunctionInstances = make([]functionInstance, 0, min(128, max(1, 4*n)))
++	}
++	m.localFunctionInstances = append(m.localFunctionInstances, functionInstance{
+ 		executable:             executable,
+ 		moduleContextOpaquePtr: m.opaquePtr,
+ 		typeID:                 typeID,
+ 		indexInModule:          funcIndex,
+-	}
+-	m.localFunctionInstances = append(m.localFunctionInstances, lf)
++	})
++	lf := &m.localFunctionInstances[len(m.localFunctionInstances)-1]
+ 	return uintptr(unsafe.Pointer(lf))
+ }
+ 
+--- /dev/null
++++ b/internal/wasm/element_reference_test.go
+@@ -0,0 +1,33 @@
++package wasm
++
++import (
++	"testing"
++
++	"github.com/tetratelabs/wazero/internal/leb128"
++	"github.com/tetratelabs/wazero/internal/testing/require"
++)
++
++func TestElementReferences(t *testing.T) {
++	m := &ModuleInstance{
++		Engine:  &mockModuleEngine{functionRefs: map[Index]Reference{0: 11, 128: 22, 16384: 33}},
++		Globals: []*GlobalInstance{{Type: GlobalType{ValType: RefTypeFuncref}, Val: 44}},
++		Tables:  []*TableInstance{{Type: RefTypeFuncref, References: make([]Reference, 6)}},
++	}
++	init := []ConstantExpression{
++		NewConstantExpressionFromOpcode(OpcodeRefFunc, leb128.EncodeUint32(0)),
++		NewConstantExpressionFromOpcode(OpcodeRefFunc, leb128.EncodeUint32(128)),
++		NewConstantExpressionFromOpcode(OpcodeRefFunc, leb128.EncodeUint32(16384)),
++		NewConstantExpressionFromOpcode(OpcodeRefFunc, []byte{0x80, 0}), // Padded LEB.
++		NewConstantExpressionFromOpcode(OpcodeGlobalGet, []byte{0}),
++		NewConstantExpressionFromOpcode(OpcodeRefNull, []byte{0x70}),
++	}
++	elems := []ElementSegment{
++		{Mode: ElementModeActive, Type: RefTypeFuncref, Init: init, OffsetExpr: NewConstantExpressionFromI32(0)},
++		{Mode: ElementModePassive, Type: RefTypeFuncref, Init: init},
++	}
++	m.buildElementInstances(elems)
++	m.applyElements(elems)
++	want := []Reference{11, 22, 33, 11, 44, 0}
++	require.Equal(t, want, m.ElementInstances[1])
++	require.Equal(t, want, m.Tables[0].References)
++}
+--- /dev/null
++++ b/internal/engine/wazevo/function_table_test.go
+@@ -0,0 +1,69 @@
++package wazevo_test
++
++import (
++	"fmt"
++	"runtime"
++	"testing"
++
++	"github.com/tetratelabs/wazero"
++	"github.com/tetratelabs/wazero/internal/engine/wazevo/testcases"
++	"github.com/tetratelabs/wazero/internal/testing/binaryencoding"
++	"github.com/tetratelabs/wazero/internal/testing/require"
++	"github.com/tetratelabs/wazero/internal/wasm"
++)
++
++func functionTableModule(n int) []byte {
++	base := testcases.CallIndirect.Module
++	elem := base.ElementSection[0]
++	elem.Init = make([]wasm.ConstantExpression, n)
++	for i := range elem.Init {
++		elem.Init[i] = wasm.NewConstantExpressionFromOpcode(wasm.OpcodeRefFunc, []byte{2})
++	}
++	return binaryencoding.EncodeModule(&wasm.Module{
++		TypeSection:     base.TypeSection,
++		FunctionSection: base.FunctionSection,
++		CodeSection:     base.CodeSection,
++		ExportSection:   base.ExportSection,
++		TableSection:    []wasm.Table{{Type: wasm.RefTypeFuncref, Min: uint32(n)}},
++		ElementSection:  []wasm.ElementSegment{elem},
++	})
++}
++
++func TestFunctionTableReferencesAfterGC(t *testing.T) {
++	ctx := t.Context()
++	r := wazero.NewRuntimeWithConfig(ctx, wazero.NewRuntimeConfigCompiler())
++	defer r.Close(ctx)
++	const n = 1025
++	inst, err := r.Instantiate(ctx, functionTableModule(n))
++	require.NoError(t, err)
++	runtime.GC()
++	f := inst.ExportedFunction(testcases.ExportedFunctionName)
++	for i := range n {
++		result, err := f.Call(ctx, uint64(i))
++		require.NoError(t, err)
++		require.Equal(t, []uint64{10}, result)
++	}
++}
++
++func BenchmarkInstantiateFunctionTable(b *testing.B) {
++	for _, n := range []int{0, 1, 8, 128, 846, 4096} {
++		b.Run(fmt.Sprint(n), func(b *testing.B) {
++			ctx := b.Context()
++			r := wazero.NewRuntimeWithConfig(ctx, wazero.NewRuntimeConfigCompiler())
++			defer r.Close(ctx)
++			mod, err := r.CompileModule(ctx, functionTableModule(n))
++			require.NoError(b, err)
++			config := wazero.NewModuleConfig().WithName("")
++			b.ReportAllocs()
++			for b.Loop() {
++				inst, err := r.InstantiateModule(ctx, mod, config)
++				if err != nil {
++					b.Fatal(err)
++				}
++				if err = inst.Close(ctx); err != nil {
++					b.Fatal(err)
++				}
++			}
++		})
++	}
++}

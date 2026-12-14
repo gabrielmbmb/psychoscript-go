@@ -1,0 +1,20 @@
+[package]
+name = "ps_bridge"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+getrandom = "0.4.3"
+psychoscript = { git = "https://github.com/anomalyco/psychoscript", rev = "0dec2e3196072e559439b90e69416b3b641874e3", default-features = false, features = ["compiler", "preserve-order"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+panic = "abort"
+strip = "symbols"
+codegen-units = 1
+lto = "fat"

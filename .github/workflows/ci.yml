@@ -1,0 +1,41 @@
+name: CI
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  consumer:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: go mod tidy -diff
+      - run: go mod verify
+      - run: make verify
+      - run: make test
+      - run: make race
+      - run: go vet ./...
+      - uses: golangci/golangci-lint-action@v8
+        if: runner.os == 'Linux'
+        with:
+          version: v2.16.0
+      - run: make consumer
+      - run: make fuzz
+  bridge:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: cd internal/bridge && rustup show active-toolchain
+      - run: make rust
+      - run: make wasm
+      - run: make verify
+      - run: git diff --exit-code -- internal/wasm/psychoscript.wasm internal/wasm/psychoscript.wasm.sha256

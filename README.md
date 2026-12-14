@@ -1,0 +1,60 @@
+# psychoscript-go
+
+Go bindings for [psychoscript](https://github.com/anomalyco/psychoscript), the original Rust JavaScript interpreter. The library embeds `psychoscript` as WebAssembly and runs it in-process with [wazero](https://github.com/tetratelabs/wazero). Your Go binary runs offline without CGO, Rust or Node.js.
+
+## Install
+
+```sh
+go get github.com/gabrielmbmb/psychoscript-go
+```
+
+## Quickstart
+
+Pass a JavaScript function body to `Execute`. JavaScript can call only the Go functions you expose through `host`. Each takes one JSON argument and returns a promise.
+
+```go
+package main
+
+import (
+    "context"
+    "encoding/json"
+    "fmt"
+
+    ps "github.com/gabrielmbmb/psychoscript-go"
+)
+
+func main() {
+    ctx := context.Background()
+    rt, err := ps.New(ctx, ps.Config{})
+    if err != nil {
+        panic(err)
+    }
+    defer rt.Close(ctx)
+
+    functions := ps.Functions{
+        "double": func(_ context.Context, arg json.RawMessage) (json.RawMessage, error) {
+            var n int
+            if err := json.Unmarshal(arg, &n); err != nil {
+                return nil, err
+            }
+            return json.Marshal(n * 2)
+        },
+    }
+
+    result, err := rt.Execute(ctx, `return await host.double(21)`, functions)
+    if err != nil {
+        panic(err)
+    }
+    fmt.Println(string(result.Value)) // 42
+}
+```
+
+Reuse the runtime across calls. Each execution gets fresh JavaScript state and no direct access to the filesystem, network or environment. [Resource limits](docs/usage.md#limits) apply by default.
+
+For repeated scripts, [compile once](docs/usage.md#compile-once-run-many-times) with `rt.Compile` and reuse the program across concurrent calls. To speed up process restarts, set [`CompilationCacheDir`](docs/usage.md#faster-startup-across-process-restarts) to a trusted, private directory. It stores compiled interpreter code, never your JavaScript.
+
+[Go API and limits](docs/usage.md) · [Build and benchmarks](docs/wasm.md) · [WASM ABI](docs/abi.md)
+
+## License
+
+[MIT](LICENSE). [psychoscript](https://github.com/anomalyco/psychoscript) and other dependencies retain their own licenses. Include the applicable [third-party notices](internal/wasm/THIRD_PARTY_NOTICES.txt) when distributing your binary.
