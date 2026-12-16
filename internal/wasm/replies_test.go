@@ -55,6 +55,22 @@ func TestLargeMixedBatch(t *testing.T) {
 	}
 }
 
+func TestErrorMessages(t *testing.T) {
+	var replies Replies
+	replies.AddError(1, "")
+	replies.AddError(2, `boom "quoted"`)
+	frame, err := replies.Request().encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := make([]byte, frame.size())
+	frame.copyTo(got)
+	const want = `{"resolve":[{"error":{"id":"1"}},{"error":{"id":"2","message":"boom \"quoted\""}}]}`
+	if string(got) != want {
+		t.Fatalf("got %s, want %s", got, want)
+	}
+}
+
 func TestValidResult(t *testing.T) {
 	var replies Replies
 	for _, raw := range []string{

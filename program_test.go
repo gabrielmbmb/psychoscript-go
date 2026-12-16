@@ -64,19 +64,19 @@ func TestProgram(t *testing.T) {
 	})
 	t.Run("fresh capabilities and VM", func(t *testing.T) {
 		p := mustCompile(t, r, `
-            if (Object.prototype.leak || host.leak) throw new Error("state leaked");
-            Object.prototype.leak=1; host.leak=1;
+            if (Object.prototype.leak) throw new Error("state leaked");
+            Object.prototype.leak=1;
             console.log("one");
-            if (typeof host.f !== "function") return "absent";
-            return await Promise.all([host.f(1),host.f(2)])
+            if (typeof f !== "function") return "absent";
+            return await Promise.all([f(1),f(2)])
         `)
 		var wg sync.WaitGroup
 		for n := range 16 {
 			wg.Go(func() {
-				var functions Functions
+				var functions Globals
 				want, calls := `"absent"`, 0
 				if n%2 == 0 {
-					functions = Functions{"f": func(_ context.Context, arg json.RawMessage) (json.RawMessage, error) {
+					functions = Globals{"f": func(_ context.Context, arg json.RawMessage) (json.RawMessage, error) {
 						return fmt.Appendf(nil, "%d%s", n+1, arg), nil
 					}}
 					want, calls = fmt.Sprintf("[%d1,%d2]", n+1, n+1), 2
@@ -88,7 +88,7 @@ func TestProgram(t *testing.T) {
 			})
 		}
 		wg.Wait()
-		_, err := p.Execute(t.Context(), Functions{"bad name": echo})
+		_, err := p.Execute(t.Context(), Globals{"bad name": echo})
 		expectKind(t, err, HostFailure)
 	})
 	t.Run("fresh randomness", func(t *testing.T) {
@@ -103,10 +103,10 @@ func TestProgram(t *testing.T) {
 		}
 	})
 	t.Run("large source and reply", func(t *testing.T) {
-		source := "let n=0;" + strings.Repeat("n += 1;\n", 4096) + `return [n,(await host.echo("λ".repeat(131072))).length]`
+		source := "let n=0;" + strings.Repeat("n += 1;\n", 4096) + `return [n,(await echo("λ".repeat(131072))).length]`
 		p := mustCompile(t, r, source)
 		for range 2 {
-			got, err := p.Execute(t.Context(), Functions{"echo": echo})
+			got, err := p.Execute(t.Context(), Globals{"echo": echo})
 			if err != nil || string(got.Value) != "[4096,131072]" {
 				t.Fatalf("got %s: %v", got.Value, err)
 			}
@@ -118,10 +118,10 @@ func TestProgram(t *testing.T) {
 		if _, err := r.Compile(ctx, "return 1"); !errors.Is(err, context.Canceled) {
 			t.Fatal(err)
 		}
-		p := mustCompile(t, r, "if (host.busy) while(true){}; return 42")
+		p := mustCompile(t, r, "if (typeof busy === \"function\") while(true){}; return 42")
 		deadline, stop := context.WithTimeout(t.Context(), 30*time.Millisecond)
 		defer stop()
-		if _, err := p.Execute(deadline, Functions{"busy": echo}); !errors.Is(err, context.DeadlineExceeded) {
+		if _, err := p.Execute(deadline, Globals{"busy": echo}); !errors.Is(err, context.DeadlineExceeded) {
 			t.Fatal(err)
 		}
 		if got, err := p.Execute(t.Context(), nil); err != nil || string(got.Value) != "42" {
@@ -142,17 +142,17 @@ func TestProgramLimits(t *testing.T) {
 		"while(true){}",
 		"return new ArrayBuffer(16*1024*1024).byteLength",
 		"return 'x'.repeat(2048)",
-		"return await host.f(123)",
-		"await host.f(1);return await host.f(2)",
+		"return await f(123)",
+		"await f(1);return await f(2)",
 	} {
 		p := mustCompile(t, r, src)
 		for range 2 {
-			_, err := p.Execute(t.Context(), Functions{"f": echo})
+			_, err := p.Execute(t.Context(), Globals{"f": echo})
 			expectKind(t, err, Budget)
 		}
 	}
-	p := mustCompile(t, r, "return host.f ? 'x'.repeat(16*1024*1024).length : 42")
-	_, err = p.Execute(t.Context(), Functions{"f": echo})
+	p := mustCompile(t, r, "return typeof f === \"function\" ? 'x'.repeat(16*1024*1024).length : 42")
+	_, err = p.Execute(t.Context(), Globals{"f": echo})
 	expectKind(t, err, Trap)
 	if got, err := p.Execute(t.Context(), nil); err != nil || string(got.Value) != "42" {
 		t.Fatalf("after trap: %s %v", got.Value, err)
@@ -161,11 +161,11 @@ func TestProgramLimits(t *testing.T) {
 
 func TestProgramShutdown(t *testing.T) {
 	r := newRuntime(t, Config{CompileWorkers: 2, MaxConcurrent: 1})
-	p := mustCompile(t, r, "return await host.hold(null)")
+	p := mustCompile(t, r, "return await hold(null)")
 	entered := make(chan struct{})
 	done := make(chan error, 1)
 	go func() {
-		_, err := p.Execute(t.Context(), Functions{"hold": func(ctx context.Context, _ json.RawMessage) (json.RawMessage, error) {
+		_, err := p.Execute(t.Context(), Globals{"hold": func(ctx context.Context, _ json.RawMessage) (json.RawMessage, error) {
 			close(entered)
 			<-ctx.Done()
 			return nil, ctx.Err()

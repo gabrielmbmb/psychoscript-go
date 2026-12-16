@@ -12,7 +12,7 @@ import (
 
 func TestSchedulerPermissions(t *testing.T) {
 	cfg := Config{MaxCalls: 8, MaxPending: 8, HostBytes: 128}
-	s := newScheduler(cfg, Functions{"f": echo}, nil)
+	s := newScheduler(cfg, functionSet{"f": echo}, nil)
 	call := wasm.Call{ID: 1, Name: "f", Arg: json.RawMessage("1")}
 	if err := s.enqueue([]wasm.Call{call}); err != nil {
 		t.Fatal(err)
@@ -101,10 +101,10 @@ func testReverse(t *testing.T, r *Runtime) {
 	}
 
 	const source = `return await Promise.all([
-        host.f(1),
-        host.f(2).then(async v => { await host.f(3); return v })
+        f(1),
+        f(2).then(async v => { await f(3); return v })
     ])`
-	functions := Functions{"f": fn}
+	functions := Globals{"f": fn}
 	done := make(chan error, 1)
 	go func() {
 		result, err := r.Execute(t.Context(), source, functions)
@@ -127,11 +127,11 @@ func testReverse(t *testing.T, r *Runtime) {
 
 func testLoserCleanup(t *testing.T, r *Runtime) {
 	for _, source := range []string{
-		`return await Promise.race([host.slow(0), host.fast(42)])`,
-		`host.slow(0); return await host.fast(42)`,
+		`return await Promise.race([slow(0), fast(42)])`,
+		`slow(0); return await fast(42)`,
 	} {
 		started, stopped := make(chan struct{}), make(chan struct{})
-		functions := Functions{
+		functions := Globals{
 			"slow": func(ctx context.Context, _ json.RawMessage) (json.RawMessage, error) {
 				close(started)
 				<-ctx.Done()

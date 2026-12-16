@@ -37,13 +37,13 @@ func (r *Runtime) Compile(ctx context.Context, source string) (*Program, error) 
 	return &Program{runtime: r, image: image}, nil
 }
 
-// Execute runs the program in a fresh instance with this call's functions
-// and budgets. It has the same callback semantics as [Runtime.Execute].
-func (p *Program) Execute(ctx context.Context, functions Functions) (Result, error) {
+// Execute runs the program in a fresh instance with this call's globals and
+// budgets. It has the same callback semantics as [Runtime.Execute].
+func (p *Program) Execute(ctx context.Context, globals Globals) (Result, error) {
 	if p == nil || p.runtime == nil {
 		return Result{}, fail(Compile, "uninitialized program")
 	}
-	return p.runtime.execute(ctx, "", p.image, functions)
+	return p.runtime.execute(ctx, "", p.image, globals)
 }
 
 // SizeBytes reports the retained program image size for cache budgeting.

@@ -10,7 +10,7 @@ go get github.com/gabrielmbmb/psychoscript-go
 
 ## Quickstart
 
-Pass a JavaScript function body to `Execute`. JavaScript can call only the Go functions you expose through `host`. Each takes one JSON argument and returns a promise.
+Pass a JavaScript function body to `Execute`. JavaScript can call only the Go functions you expose through globals. A `ps.Function` takes at most one JSON argument and returns a promise. A `ps.Namespace` groups functions and nested namespaces into a JavaScript object. There is no implicit `host` global.
 
 ```go
 package main
@@ -31,17 +31,19 @@ func main() {
     }
     defer rt.Close(ctx)
 
-    functions := ps.Functions{
-        "double": func(_ context.Context, arg json.RawMessage) (json.RawMessage, error) {
-            var n int
-            if err := json.Unmarshal(arg, &n); err != nil {
-                return nil, err
-            }
-            return json.Marshal(n * 2)
+    globals := ps.Globals{
+        "tools": ps.Namespace{
+            "double": func(_ context.Context, arg json.RawMessage) (json.RawMessage, error) {
+                var n int
+                if err := json.Unmarshal(arg, &n); err != nil {
+                    return nil, err
+                }
+                return json.Marshal(n * 2)
+            },
         },
     }
 
-    result, err := rt.Execute(ctx, `return await host.double(21)`, functions)
+    result, err := rt.Execute(ctx, `return await tools.double(21)`, globals)
     if err != nil {
         panic(err)
     }

@@ -9,10 +9,10 @@ import (
 // Report preparation separately; no JS runs during Compile.
 func BenchmarkProgram(b *testing.B) {
 	r := newRuntime(b, Config{Steps: 10_000_000})
-	functions := Functions{"echo": echo}
+	functions := Globals{"echo": echo}
 	for _, tc := range []struct{ name, source, want string }{
 		{"Arithmetic", "return 6 * 7", "42"},
-		{"Callback", "return await host.echo(42)", "42"},
+		{"Callback", "return await echo(42)", "42"},
 		{"Source2KiB", "let n=0;" + strings.Repeat("n += 1;\n", 256) + "return n", "256"},
 		{"Source32KiB", "let n=0;" + strings.Repeat("n += 1;\n", 4096) + "return n", "4096"},
 	} {

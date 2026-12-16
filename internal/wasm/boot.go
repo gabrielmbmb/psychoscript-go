@@ -82,7 +82,7 @@ func bootstrap(ctx context.Context, mod api.Module) (region, error) {
 	if err != nil {
 		return region{}, err
 	}
-	if version[0] != 4 {
+	if version[0] != 5 {
 		return region{}, fmt.Errorf("%w: unsupported ABI version %d", ErrProtocol, version[0])
 	}
 	result, err := mod.ExportedFunction("ps_bootstrap").Call(ctx)

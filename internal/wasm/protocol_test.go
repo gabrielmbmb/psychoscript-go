@@ -31,6 +31,31 @@ func TestEncode(t *testing.T) {
 	}
 }
 
+func TestEncodeGlobals(t *testing.T) {
+	opts := RunOptions{
+		Run: "7",
+		Globals: []Binding{
+			{Name: "f"},
+			{Name: "tools", Namespace: []Binding{{Name: "read"}, {Name: "nested", Namespace: []Binding{{Name: "write"}}}}},
+		},
+		Limits: Limits{Steps: 1, Heap: 1, Source: 1, Output: 1, Logs: 1, Depth: 1, Calls: 1},
+	}
+	req := Request{Start: &Start{
+		Source:     "return 1",
+		RunOptions: opts,
+	}}
+	frame, err := req.encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	const want = `{"start":{"source":"return 1","run":"7","globals":[{"name":"f"},{"name":"tools","namespace":[{"name":"read"},{"name":"nested","namespace":[{"name":"write"}]}]}],"limits":{"steps":1,"heap":1,"source":1,"output":1,"logs":1,"depth":1,"calls":1}}}`
+	got := make([]byte, frame.size())
+	frame.copyTo(got)
+	if string(got) != want {
+		t.Fatalf("encode globals: got %s, want %s", got, want)
+	}
+}
+
 func TestDecodeOwnsResponse(t *testing.T) {
 	// The guest may overwrite the entire frame as soon as decode returns.
 	pending := []byte(`{"status":"waiting","calls":[{"id":"12","name":"read","arg":{"key":"text"}}]}`)

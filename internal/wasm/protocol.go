@@ -35,10 +35,17 @@ type Start struct {
 	RunOptions
 }
 
+// Binding describes one host global or namespace entry. Namespace is nil for
+// a callable function and non-nil for an object of nested bindings.
+type Binding struct {
+	Name      string    `json:"name"`
+	Namespace []Binding `json:"namespace,omitempty"`
+}
+
 type RunOptions struct {
-	Run    string   `json:"run"`
-	Names  []string `json:"names"`
-	Limits Limits   `json:"limits"`
+	Run     string    `json:"run"`
+	Globals []Binding `json:"globals,omitempty"`
+	Limits  Limits    `json:"limits"`
 }
 
 // Request represents one externally tagged message (see docs/abi.md).

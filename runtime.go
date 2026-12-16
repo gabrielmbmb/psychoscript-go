@@ -1,13 +1,11 @@
 // Package psychoscript executes JavaScript program bodies using an embedded
 // psychoscript interpreter. A [Runtime] shares compiled code across executions;
-// each execution has fresh memory and its own [Functions] allowlist.
+// each execution has fresh memory and its own [Globals] bindings.
 package psychoscript
 
 import (
 	"context"
 	"encoding/json"
-	"maps"
-	"slices"
 	"strconv"
 	"sync"
 	"unicode/utf8"
@@ -74,17 +72,18 @@ func New(ctx context.Context, cfg Config) (*Runtime, error) {
 	}, nil
 }
 
-// Execute runs a JavaScript program body in a fresh instance. Each entry in
-// functions is available as host.<name> and returns a promise. Pass nil for
-// no host functions. Do not mutate the map during the initial copy.
-// The deadline includes waiting for admission and host calls.
-func (r *Runtime) Execute(ctx context.Context, source string, functions Functions) (Result, error) {
-	return r.execute(ctx, source, nil, functions)
+// Execute runs a JavaScript program body in a fresh instance. Entries in
+// globals are exposed as JavaScript globals, with nested [Namespace] values
+// becoming objects of callbacks. Pass nil for no host globals. Do not mutate
+// the maps during the initial copy. The deadline includes waiting for
+// admission and host calls.
+func (r *Runtime) Execute(ctx context.Context, source string, globals Globals) (Result, error) {
+	return r.execute(ctx, source, nil, globals)
 }
 
 // execute owns the instance until it is discarded, even on a trap.
-func (r *Runtime) execute(ctx context.Context, source string, image *wasm.Image, functions Functions) (result Result, err error) {
-	ctx, op, err := r.admit(ctx, source, functions)
+func (r *Runtime) execute(ctx context.Context, source string, image *wasm.Image, globals Globals) (result Result, err error) {
+	ctx, op, err := r.admit(ctx, source, globals)
 	if err != nil {
 		return Result{}, err
 	}
@@ -101,9 +100,9 @@ func (r *Runtime) execute(ctx context.Context, source string, image *wasm.Image,
 	}()
 
 	opts := wasm.RunOptions{
-		Run:    strconv.FormatUint(op.id, 10),
-		Names:  slices.Sorted(maps.Keys(op.functions)),
-		Limits: r.cfg.guestLimits(),
+		Run:     strconv.FormatUint(op.id, 10),
+		Globals: op.globals,
+		Limits:  r.cfg.guestLimits(),
 	}
 	var req wasm.Request
 	if image == nil {
@@ -118,23 +117,24 @@ func (r *Runtime) execute(ctx context.Context, source string, image *wasm.Image,
 type operation struct {
 	id        uint64
 	cancel    context.CancelFunc
-	functions Functions
+	functions functionSet
+	globals   []wasm.Binding
 }
 
 // Compile and both execution paths share deadlines, shutdown registration
 // and the same finite pool of slots. Snapshot callbacks before queueing.
-func (r *Runtime) admit(ctx context.Context, source string, functions Functions) (context.Context, operation, error) {
+func (r *Runtime) admit(ctx context.Context, source string, globals Globals) (context.Context, operation, error) {
 	ctx, cancel := context.WithTimeout(ctx, r.cfg.Timeout)
 	id, err := r.register(cancel)
 	if err != nil {
 		cancel()
 		return nil, operation{}, err
 	}
-	registry, err := r.validate(ctx, source, functions)
+	registry, bindings, err := r.validate(ctx, source, globals)
 	if err == nil {
 		select {
 		case r.runSlots <- struct{}{}:
-			return ctx, operation{id: id, cancel: cancel, functions: registry}, nil
+			return ctx, operation{id: id, cancel: cancel, functions: registry, globals: bindings}, nil
 		case <-ctx.Done():
 			err = canceled(ctx)
 		}
@@ -144,17 +144,17 @@ func (r *Runtime) admit(ctx context.Context, source string, functions Functions)
 	return nil, operation{}, err
 }
 
-func (r *Runtime) validate(ctx context.Context, source string, functions Functions) (Functions, error) {
+func (r *Runtime) validate(ctx context.Context, source string, globals Globals) (functionSet, []wasm.Binding, error) {
 	if ctx.Err() != nil {
-		return nil, canceled(ctx)
+		return nil, nil, canceled(ctx)
 	}
 	if len(source) > r.cfg.SourceBytes {
-		return nil, fail(Budget, "source limit exceeded")
+		return nil, nil, fail(Budget, "source limit exceeded")
 	}
 	if !utf8.ValidString(source) {
-		return nil, fail(Compile, "invalid UTF-8 source")
+		return nil, nil, fail(Compile, "invalid UTF-8 source")
 	}
-	return functions.snapshot()
+	return globals.snapshot()
 }
 
 func (r *Runtime) release(op operation) {

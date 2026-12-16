@@ -18,6 +18,8 @@ use std::{
 };
 
 const FRAME: usize = 1 << 20;
+const MAX_FUNCTIONS: usize = 1024;
+const MAX_GLOBAL_DEPTH: usize = 64;
 
 // Reject oversized output during serialization, before escaped strings can
 // expand to many times the frame budget. Only used for JSON and its envelope.
@@ -145,6 +147,14 @@ impl psychoscript::RandomProvider for SystemRandom {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Global {
+    name: String,
+    #[serde(default)]
+    namespace: Option<Vec<Global>>,
+}
+
+#[derive(Deserialize)]
 #[serde(rename_all = "lowercase", deny_unknown_fields)]
 enum Request {
     Compile {
@@ -153,19 +163,21 @@ enum Request {
     },
     Run {
         run: String,
-        names: Vec<String>,
+        #[serde(default)]
+        globals: Vec<Global>,
         limits: Budget,
     },
     Start {
         source: String,
         run: String,
-        names: Vec<String>,
+        #[serde(default)]
+        globals: Vec<Global>,
         limits: Budget,
     },
     Poll,
     Resolve(Vec<Reply>),
 }
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Budget {
     steps: u64,
@@ -179,8 +191,15 @@ struct Budget {
 #[derive(Deserialize)]
 #[serde(rename_all = "lowercase", deny_unknown_fields)]
 enum Reply {
-    Ok { id: String, value: Value },
-    Error { id: String },
+    Ok {
+        id: String,
+        value: Value,
+    },
+    Error {
+        id: String,
+        #[serde(default)]
+        message: Option<String>,
+    },
 }
 
 #[derive(Default)]
@@ -242,6 +261,10 @@ fn reject(message: &'static str) -> HostValue {
     Failure::new("HostError", message).into()
 }
 
+fn reject_message(message: String) -> HostValue {
+    Failure::new("HostError", message).into()
+}
+
 async fn invoke(shared: Shared, name: String, args: Vec<HostValue>, max: usize) -> HostResult {
     let id = {
         let mut q = shared.lock().unwrap();
@@ -250,10 +273,11 @@ async fn invoke(shared: Shared, name: String, args: Vec<HostValue>, max: usize) 
             q.overflow = true;
             return Err(reject("call limit"));
         }
-        let [arg] = args.as_slice() else {
-            return Err(reject("expected one JSON argument"));
+        let arg = match args.as_slice() {
+            [] => Value::Null,
+            [arg] => arg.to_json().ok_or_else(|| reject("invalid argument"))?,
+            _ => return Err(reject("expected at most one JSON argument")),
         };
-        let arg = arg.to_json().ok_or_else(|| reject("invalid argument"))?;
         let id = q.count.to_string();
         let call = Call {
             id: &id,
@@ -302,30 +326,86 @@ struct Driver {
     ready: bool,
 }
 
+fn valid_globals(entries: &[Global], depth: usize, count: &mut usize) -> bool {
+    if depth > MAX_GLOBAL_DEPTH {
+        return false;
+    }
+    let mut names = HashSet::new();
+    for entry in entries {
+        if entry.name.is_empty() || !names.insert(entry.name.as_str()) {
+            return false;
+        }
+        match &entry.namespace {
+            Some(children) => {
+                if children.is_empty() || !valid_globals(children, depth + 1, count) {
+                    return false;
+                }
+            }
+            None => {
+                *count += 1;
+                if *count > MAX_FUNCTIONS {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+fn join_path(prefix: &str, name: &str) -> String {
+    if prefix.is_empty() {
+        name.to_owned()
+    } else {
+        format!("{prefix}.{name}")
+    }
+}
+
+fn host_globals(
+    entries: &[Global],
+    prefix: &str,
+    queue: &Shared,
+    calls: usize,
+) -> Vec<(String, HostValue)> {
+    entries
+        .iter()
+        .map(|entry| {
+            let path = join_path(prefix, &entry.name);
+            let value = match &entry.namespace {
+                Some(children) => HostValue::object(host_globals(children, &path, queue, calls)),
+                None => {
+                    let q = queue.clone();
+                    let key = path.clone();
+                    let f = HostFunction::new_async(move |args, _| {
+                        invoke(q.clone(), key.clone(), args, calls)
+                    });
+                    f.into()
+                }
+            };
+            (entry.name.clone(), value)
+        })
+        .collect()
+}
+
 impl Driver {
-    fn start(code: Code<'_>, run: String, names: Vec<String>, b: Budget) -> Option<Self> {
+    fn start(code: Code<'_>, run: String, globals: Vec<Global>, b: Budget) -> Option<Self> {
         if b.steps == 0
             || b.heap == 0
             || b.output == 0
             || b.source == 0
             || b.calls == 0
             || !(1..=64).contains(&b.depth)
-            || names.iter().collect::<HashSet<_>>().len() != names.len()
         {
             return None;
         }
+        let mut count = 0;
+        if !valid_globals(&globals, 0, &mut count) {
+            return None;
+        }
         let queue = Shared::default();
-        let host = HostValue::object(names.into_iter().map(|name| {
-            let q = queue.clone();
-            let key = name.clone();
-            let f = HostFunction::new_async(move |args, _| {
-                invoke(q.clone(), key.clone(), args, b.calls)
-            });
-            (name, f.into())
-        }));
+        let globals = host_globals(&globals, "", &queue, b.calls);
         let runtime = Runtime::make()
             .random(SystemRandom)
-            .globals(move |_| [("host", host.clone())])
+            .globals(move |_| globals.clone())
             .limits(Limits {
                 max_steps: Some(b.steps),
                 max_heap_bytes: Some(b.heap),
@@ -354,7 +434,13 @@ impl Driver {
             for reply in replies {
                 let (id, result) = match reply {
                     Reply::Ok { id, value } => (id, Ok(HostValue::from_json(&value))),
-                    Reply::Error { id } => (id, Err(reject("host function failed"))),
+                    Reply::Error { id, message } => {
+                        let failure = match message {
+                            Some(message) if !message.is_empty() => reject_message(message),
+                            _ => reject("host function failed"),
+                        };
+                        (id, Err(failure))
+                    }
                 };
                 let slot = queue.slots.get_mut(&id)?;
                 wakes.push(slot.waker.take()?);
@@ -451,22 +537,31 @@ impl Reactor {
                     Err(d) => return Some(Response::Terminal(diagnostic(&d))),
                 }
             }
-            Request::Run { run, names, limits } => {
+            Request::Run {
+                run,
+                globals,
+                limits,
+            } => {
                 let Self::Compiled(compiled) = self else {
                     return None;
                 };
                 if compiled.code().len() > limits.source {
                     return Some(failure("budget", "source limit"));
                 }
-                *self = Self::Running(Driver::start(Code::Compiled(compiled), run, names, limits)?);
+                *self = Self::Running(Driver::start(
+                    Code::Compiled(compiled),
+                    run,
+                    globals,
+                    limits,
+                )?);
             }
             Request::Start {
                 source,
                 run,
-                names,
+                globals,
                 limits,
             } if matches!(self, Self::Fresh) => {
-                *self = Self::Running(Driver::start(Code::Source(&source), run, names, limits)?);
+                *self = Self::Running(Driver::start(Code::Source(&source), run, globals, limits)?);
             }
             Request::Poll if matches!(self, Self::Running(driver) if driver.ready) => (),
             Request::Resolve(replies) => {
@@ -519,7 +614,7 @@ thread_local! {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn ps_abi_version() -> u32 {
-    4
+    5
 }
 
 // Compile a constant to initialize upstream's process-local built-in image
@@ -658,7 +753,7 @@ mod tests {
     #[test]
     fn compile_only_then_run_once() {
         let compile = br#"{"compile":{"source":"return 42","max_source_bytes":100}}"#;
-        let run = br#"{"run":{"run":"1","names":[],"limits":{"steps":10000,"heap":33554432,"output":100,"logs":100,"depth":32,"source":100,"calls":2}}}"#;
+        let run = br#"{"run":{"run":"1","globals":[],"limits":{"steps":10000,"heap":33554432,"output":100,"logs":100,"depth":32,"source":100,"calls":2}}}"#;
         for invalid in [compile.as_slice(), br#""poll""#, br#"{"resolve":[]}"#] {
             let mut reactor = Reactor::default();
             assert_eq!(reactor.exchange(compile), br#"{"status":"compiled"}"#);
@@ -678,12 +773,100 @@ mod tests {
     }
 
     #[test]
+    fn namespaced_globals_zero_args_and_error_messages() {
+        let budget = Budget {
+            steps: 10000,
+            heap: 32 << 20,
+            output: 100,
+            logs: 100,
+            depth: 32,
+            source: 200,
+            calls: 2,
+        };
+        let globals = vec![Global {
+            name: "tools".into(),
+            namespace: Some(vec![Global {
+                name: "echo".into(),
+                namespace: None,
+            }]),
+        }];
+        let mut driver = Driver::start(
+            r#"try { await tools.echo() } catch (e) { return e.message }"#.into(),
+            "a".into(),
+            globals,
+            budget,
+        )
+        .unwrap();
+        let Response::Pending(bytes) = driver.step() else {
+            panic!("expected pending")
+        };
+        let frame: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(frame["status"], "waiting");
+        assert_eq!(frame["calls"][0]["name"], "tools.echo");
+        assert_eq!(frame["calls"][0]["arg"], Value::Null);
+        let id = frame["calls"][0]["id"].as_str().unwrap().to_owned();
+        assert!(
+            driver
+                .resolve(vec![Reply::Error {
+                    id,
+                    message: Some("denied".into()),
+                }])
+                .is_some()
+        );
+        let Response::Terminal(value) = driver.step() else {
+            panic!("expected terminal")
+        };
+        assert_eq!(value["status"], "done");
+        assert_eq!(value["value"], "denied");
+    }
+
+    #[test]
+    fn rejects_invalid_globals() {
+        let budget = Budget {
+            steps: 10000,
+            heap: 32 << 20,
+            output: 100,
+            logs: 100,
+            depth: 32,
+            source: 100,
+            calls: 2,
+        };
+        for globals in [
+            vec![
+                Global {
+                    name: "f".into(),
+                    namespace: None,
+                },
+                Global {
+                    name: "f".into(),
+                    namespace: None,
+                },
+            ],
+            vec![Global {
+                name: "tools".into(),
+                namespace: Some(Vec::new()),
+            }],
+            vec![Global {
+                name: String::new(),
+                namespace: None,
+            }],
+        ] {
+            assert!(
+                Driver::start("return 1".into(), "a".into(), globals, budget.clone()).is_none()
+            );
+        }
+    }
+
+    #[test]
     fn rejects_unknown_and_duplicate_replies() {
         for ids in [["1", "1"], ["2", "1"]] {
             let mut driver = Driver::start(
-                "return await host.f(null)".into(),
+                "return await f(null)".into(),
                 "a".into(),
-                vec!["f".into()],
+                vec![Global {
+                    name: "f".into(),
+                    namespace: None,
+                }],
                 Budget {
                     steps: 10000,
                     heap: 32 << 20,
@@ -704,7 +887,10 @@ mod tests {
                 driver
                     .resolve(
                         ids.into_iter()
-                            .map(|id| Reply::Error { id: id.into() })
+                            .map(|id| Reply::Error {
+                                id: id.into(),
+                                message: None,
+                            })
                             .collect()
                     )
                     .is_none()

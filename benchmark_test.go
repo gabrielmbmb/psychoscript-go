@@ -48,13 +48,13 @@ func benchmarkCompile(b *testing.B, cfg Config) {
 
 func BenchmarkExecute(b *testing.B) {
 	r := newRuntime(b, Config{MaxCalls: 128, MaxPending: 128, Steps: 10_000_000})
-	functions := Functions{"echo": echo}
+	functions := Globals{"echo": echo}
 	for _, tc := range []struct{ name, source string }{
 		{"Arithmetic", "return 6 * 7"},
-		{"Callback", "return await host.echo(42)"},
-		{"Sequential100", "let v = 0; for (let i = 0; i < 100; i++) v = await host.echo(v + 1); return v"},
-		{"Fanout32", "return await Promise.all(Array.from({length:32},(_,i)=>host.echo(i)))"},
-		{"JSON256KiB", "return await host.echo({data:'x'.repeat(262144)})"},
+		{"Callback", "return await echo(42)"},
+		{"Sequential100", "let v = 0; for (let i = 0; i < 100; i++) v = await echo(v + 1); return v"},
+		{"Fanout32", "return await Promise.all(Array.from({length:32},(_,i)=>echo(i)))"},
+		{"JSON256KiB", "return await echo({data:'x'.repeat(262144)})"},
 	} {
 		b.Run(tc.name, func(b *testing.B) {
 			b.ReportAllocs()
@@ -105,7 +105,7 @@ func BenchmarkExecute(b *testing.B) {
 	// Unlike RunParallel's ns/op, latency includes the time each individual
 	// request spends waiting for an execution slot.
 	b.Run("Latency", func(b *testing.B) {
-		const source = `const x = await host.echo({items:[1,2,3]}); return x.items.reduce((a,b)=>a+b,0)`
+		const source = `const x = await echo({items:[1,2,3]}); return x.items.reduce((a,b)=>a+b,0)`
 		var mu sync.Mutex
 		samples := make([]time.Duration, 0, b.N)
 		b.RunParallel(func(pb *testing.PB) {
@@ -145,11 +145,11 @@ func reportLatency(b *testing.B, samples []time.Duration) {
 // from the aggregate ns/op, which measures inverse throughput.
 func BenchmarkScaling(b *testing.B) {
 	r := newRuntime(b, Config{MaxConcurrent: 12})
-	f := Functions{"echo": echo}
+	f := Globals{"echo": echo}
 	for _, tc := range []struct{ name, source string }{
 		{"Arithmetic", "return 6*7"},
-		{"Callbacks", `const a=await Promise.all([host.echo(12),host.echo(13),host.echo(17)]);
-            return await host.echo(a[0]+a[1]+a[2])`},
+		{"Callbacks", `const a=await Promise.all([echo(12),echo(13),echo(17)]);
+            return await echo(a[0]+a[1]+a[2])`},
 	} {
 		p, err := r.Compile(b.Context(), tc.source)
 		if err != nil {
@@ -186,7 +186,7 @@ func BenchmarkScaling(b *testing.B) {
 // costs, plus a smaller payload with many separate numbers.
 func BenchmarkPayload(b *testing.B) {
 	r := newRuntime(b, Config{})
-	f := Functions{"echo": echo}
+	f := Globals{"echo": echo}
 	nums := make([]int, 8192)
 	for i := range nums {
 		nums[i] = i
@@ -206,7 +206,7 @@ func BenchmarkPayload(b *testing.B) {
 			if err != nil {
 				b.Fatal(err)
 			}
-			source := "return await host.echo(" + tc.expr + ")"
+			source := "return await echo(" + tc.expr + ")"
 			b.ReportAllocs()
 			for b.Loop() {
 				got, err := r.Execute(b.Context(), source, f)

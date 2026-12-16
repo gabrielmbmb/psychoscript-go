@@ -3,6 +3,7 @@ package psychoscript
 import (
 	"context"
 	"encoding/json"
+	"errors"
 
 	"github.com/gabrielmbmb/psychoscript-go/internal/wasm"
 )
@@ -11,7 +12,7 @@ import (
 // the guest and mutates these fields. Workers only send completions.
 type scheduler struct {
 	cfg       Config
-	functions Functions
+	functions functionSet
 	slots     chan struct{} // shared across all executions on this Runtime
 	replies   chan completion
 
@@ -23,7 +24,7 @@ type scheduler struct {
 	stats    Stats
 }
 
-func newScheduler(cfg Config, functions Functions, slots chan struct{}) *scheduler {
+func newScheduler(cfg Config, functions functionSet, slots chan struct{}) *scheduler {
 	return &scheduler{
 		cfg:       cfg,
 		functions: functions,
@@ -180,8 +181,16 @@ func (s *scheduler) launch(ctx context.Context) {
 }
 
 type completion struct {
-	id    uint64
-	value json.RawMessage // nil rejects the promise
+	id      uint64
+	value   json.RawMessage // nil rejects the promise
+	message string          // visible HostError message for a rejection
+}
+
+func (c completion) size() int {
+	if c.value != nil {
+		return len(c.value)
+	}
+	return len(c.message)
 }
 
 // handle deliberately doesn't capture the scheduler or instance: callbacks
@@ -203,7 +212,19 @@ func handle(ctx context.Context, slots <-chan struct{}, replies chan<- completio
 	}
 	if value, err := fn(ctx, call.Arg); err == nil {
 		reply.value = value
+	} else {
+		reply.message = hostErrorMessage(err)
 	}
+}
+
+func hostErrorMessage(err error) string {
+	if value, ok := errors.AsType[HostError](err); ok {
+		return value.Message
+	}
+	if pointer, ok := errors.AsType[*HostError](err); ok && pointer != nil {
+		return pointer.Message
+	}
+	return ""
 }
 
 // Drain only replies already available. Never wait for a batch to fill.
@@ -213,16 +234,20 @@ func (s *scheduler) resolve(reply completion) (wasm.Request, error) {
 	const maxBatch = 8
 	for n := 1; ; n++ {
 		s.running--
-		if err := s.charge(len(reply.value)); err != nil {
+		if err := s.charge(reply.size()); err != nil {
 			return wasm.Request{}, err
 		}
-		s.batch.Add(reply.id, reply.value, s.cfg.Depth)
+		if reply.value == nil {
+			s.batch.AddError(reply.id, reply.message)
+		} else {
+			s.batch.Add(reply.id, reply.value, s.cfg.Depth)
+		}
 		if s.running == 0 || n == maxBatch {
 			break
 		}
 		select {
 		case next := <-s.replies:
-			if !s.batch.Fits(len(next.value)) || len(next.value) > s.cfg.HostBytes-s.stats.HostBytes {
+			if !s.batch.Fits(next.size()) || next.size() > s.cfg.HostBytes-s.stats.HostBytes {
 				s.deferred = &next
 				return s.batch.Request(), nil
 			}

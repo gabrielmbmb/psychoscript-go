@@ -19,9 +19,9 @@ func TestCompilationCache(t *testing.T) {
 	const child = "compilation-cache-child"
 	if args := flag.Args(); len(args) == 2 && args[0] == child {
 		r := newRuntime(t, Config{CompilationCacheDir: args[1], MemoryPages: 192})
-		expect(t, r, "return typeof host.f", nil, `"undefined"`)
-		p := mustCompile(t, r, "return await host.f(42)")
-		got, err := p.Execute(t.Context(), Functions{"f": echo})
+		expect(t, r, "return typeof f", nil, `"undefined"`)
+		p := mustCompile(t, r, "return await f(42)")
+		got, err := p.Execute(t.Context(), Globals{"f": echo})
 		if err != nil || string(got.Value) != "42" {
 			t.Fatalf("cached program: %s %v", got.Value, err)
 		}
@@ -45,7 +45,7 @@ func TestCompilationCache(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	expect(t, r, "return await host.f(21)", Functions{"f": echo}, "21")
+	expect(t, r, "return await f(21)", Globals{"f": echo}, "21")
 	if err := r.Close(t.Context()); err != nil {
 		t.Fatal(err)
 	}

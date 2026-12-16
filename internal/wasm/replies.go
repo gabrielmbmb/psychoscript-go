@@ -2,6 +2,7 @@ package wasm
 
 import (
 	"bytes"
+	"encoding/json"
 	"encoding/json/jsontext"
 	"io"
 	"strconv"
@@ -20,16 +21,14 @@ type Replies struct {
 // Validation permits copying raw JSON without a second parse by the encoder.
 // A nil or malformed value rejects only this promise, not the whole batch.
 func (r *Replies) Add(id uint64, value jsontext.Value, maxDepth int) {
+	if value == nil || !r.validResult(value, maxDepth) {
+		r.AddError(id, "")
+		return
+	}
 	if len(r.frame) == 0 {
 		r.frame = append(r.frame, `{"resolve":[`...)
 	} else {
 		r.frame = append(r.frame, ',')
-	}
-	if value == nil || !r.validResult(value, maxDepth) {
-		r.frame = append(r.frame, `{"error":{"id":"`...)
-		r.frame = strconv.AppendUint(r.frame, id, 10)
-		r.frame = append(r.frame, `"}}`...)
-		return
 	}
 	r.frame = append(r.frame, `{"ok":{"id":"`...)
 	r.frame = strconv.AppendUint(r.frame, id, 10)
@@ -43,6 +42,26 @@ func (r *Replies) Add(id uint64, value jsontext.Value, maxDepth int) {
 		r.frame = append(r.frame, value...)
 	}
 	r.frame = append(r.frame, '}', '}')
+}
+
+// AddError appends one failed completion. A non-empty message is carried to
+// the guest; an empty message uses the binding's generic rejection.
+func (r *Replies) AddError(id uint64, message string) {
+	if len(r.frame) == 0 {
+		r.frame = append(r.frame, `{"resolve":[`...)
+	} else {
+		r.frame = append(r.frame, ',')
+	}
+	r.frame = append(r.frame, `{"error":{"id":"`...)
+	r.frame = strconv.AppendUint(r.frame, id, 10)
+	r.frame = append(r.frame, '"')
+	if message != "" {
+		if encoded, err := json.Marshal(message); err == nil {
+			r.frame = append(r.frame, `,"message":`...)
+			r.frame = append(r.frame, encoded...)
+		}
+	}
+	r.frame = append(r.frame, `}}`...)
 }
 
 // Fits leaves room for a 20-digit ID, the envelope and final delimiters.

@@ -1,6 +1,6 @@
 # psychoscript pull ABI
 
-One anonymous WASI instance, one owner goroutine, one program. The guest exposes registered names on the JavaScript `host` object. It never imports a Go callback or accepts another start. No instance reuse, reentrancy, shared memory or snapshot serialization.
+One anonymous WASI instance, one owner goroutine, one program. The guest exposes the host-provided globals, including nested namespace objects; there is no implicit `host` global. It never imports a Go callback or accepts another start. No instance reuse, reentrancy, shared memory or snapshot serialization.
 
 ## Transport
 
@@ -27,7 +27,7 @@ For explicit `Runtime.Compile`, a separate private module gets the built-ins ima
 
 The engine checks the restored stack pointer and input region and finds the first non-stack page that differs from a pristine module. If the suffix starts at the same address as the built-ins, the engine compares it against the immutable built-ins and any zero-filled growth in 128-byte blocks. It packs adjacent changed blocks into at most 128 spans. A different layout, too many spans or no space savings selects a full suffix instead. Both paths copy the data into Go-owned memory before the private module closes. It can include compiler data, source, allocator scratch and the mailbox. It is not a portable bytecode format. Users cannot import or export these images. No memory from a run is ever captured.
 
-Each `Program.Execute` grows a new module through wazero and copies either the full suffix or the shared built-ins followed by the program's changed spans. No guest call occurs until reconstruction is complete. It sends `run` rather than source. The bridge uses `Code::Compiled` with that run's new runtime, providers, limits and host object. `TestReactor/compiled_image` compares every non-stack byte with an independent compilation and runs the same image twice. Recheck it along with the boot guard after changing the artifact.
+Each `Program.Execute` grows a new module through wazero and copies either the full suffix or the shared built-ins followed by the program's changed spans. No guest call occurs until reconstruction is complete. It sends `run` rather than source. The bridge uses `Code::Compiled` with that run's new runtime, providers, limits and host globals. `TestReactor/compiled_image` compares every non-stack byte with an independent compilation and runs the same image twice. Recheck it along with the boot guard after changing the artifact.
 
 ### Frame ownership
 
@@ -42,15 +42,15 @@ The caller releases the input for reuse when the exchange returns. Starting the 
 The Go request, response and reply encoders live in `internal/wasm/protocol.go` and `internal/wasm/replies.go`. Each exchange uses one externally tagged JSON value. Whitespace here is for readability. Call IDs are positive integers encoded as decimal strings, scoped to this execution. The guest issues them in increasing order; invalid arguments can leave gaps. Go rejects repeated or decreasing IDs without retaining an ever-growing history. Replies can arrive in any order. Go assigns the run ID; no guest field selects a run or conveys authority.
 
 ```json
-{"start":{"source":"return await host.double({n:21})","run":"7","names":["double"],"limits":{"steps":5000000,"heap":33554432,"source":65536,"output":524288,"logs":65536,"depth":32,"calls":64}}}
+{"start":{"source":"return await tools.double({n:21})","run":"7","globals":[{"name":"tools","namespace":[{"name":"double"}]}],"limits":{"steps":5000000,"heap":33554432,"source":65536,"output":524288,"logs":65536,"depth":32,"calls":64}}}
 ```
 
 ```json
-{"compile":{"source":"return await host.double({n:21})","max_source_bytes":65536}}
+{"compile":{"source":"return await tools.double({n:21})","max_source_bytes":65536}}
 ```
 
 ```json
-{"run":{"run":"8","names":["double"],"limits":{"steps":5000000,"heap":33554432,"source":65536,"output":524288,"logs":65536,"depth":32,"calls":64}}}
+{"run":{"run":"8","globals":[{"name":"tools","namespace":[{"name":"double"}]}],"limits":{"steps":5000000,"heap":33554432,"source":65536,"output":524288,"logs":65536,"depth":32,"calls":64}}}
 ```
 
 ```json
@@ -65,7 +65,11 @@ The Go request, response and reply encoders live in `internal/wasm/protocol.go` 
 {"resolve":[{"error":{"id":"2"}},{"ok":{"id":"3","value":null}}]}
 ```
 
-A fresh reactor accepts either `start` (compile and execute) or `compile` (prepare only). `compile` returns `compiled` or `failed`, never callbacks. A compiled reactor accepts only `run`, exactly once. It rechecks source length against the execution limit. A `poll` is legal only after `ready`. A nonempty `resolve` batch is legal after `ready` or `waiting`, for previously issued, unresolved calls only. Go drains at most eight immediately available completions in receive order, without waiting to fill the batch. If the next reply would exceed the frame or remaining traffic budget it is held for the next turn, still counted as pending. The owner checks its budget before sending it. An error reply carries no private diagnostic. An unknown ID, repeated completion, bad transition, duplicate registration or malformed request fails the instance. There is no retry after a protocol failure.
+```json
+{"resolve":[{"error":{"id":"4","message":"tool failed"}},{"ok":{"id":"5","value":null}}]}
+```
+
+Each `globals` entry is `{"name": ...}` for a callable host function or `{"name": ..., "namespace": [...]}` for an object of nested entries. Namespace entries use the same shape recursively. Present call names are the dot-joined path (`tools.double`); Go validates that names are ASCII identifiers, so the separator is unambiguous. The bridge rejects empty names, duplicate siblings, empty namespaces, more than 1,024 functions and depth over 64. A fresh reactor accepts either `start` (compile and execute) or `compile` (prepare only). `compile` returns `compiled` or `failed`, never callbacks. A compiled reactor accepts only `run`, exactly once. It rechecks source length against the execution limit. A `poll` is legal only after `ready`. A nonempty `resolve` batch is legal after `ready` or `waiting`, for previously issued, unresolved calls only. Go drains at most eight immediately available completions in receive order, without waiting to fill the batch. If the next reply would exceed the frame or remaining traffic budget it is held for the next turn, still counted as pending. The owner checks its budget before sending it. An error reply without `message` carries no private diagnostic and rejects with the generic `HostError`; an optional `message` is rejected with that message. An unknown ID, repeated completion, bad transition, duplicate registration or malformed request fails the instance. There is no retry after a protocol failure.
 
 ## Responses
 
@@ -78,7 +82,7 @@ A fresh reactor accepts either `start` (compile and execute) or `compile` (prepa
 ```
 
 ```json
-{"status":"waiting","calls":[{"id":"1","name":"double","arg":{"n":21}}]}
+{"status":"waiting","calls":[{"id":"1","name":"tools.double","arg":{"n":21}}]}
 ```
 
 ```json

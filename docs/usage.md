@@ -4,20 +4,20 @@ This Go library embeds the original [psychoscript](https://github.com/anomalyco/
 
 ## Using the Go API
 
-Import `github.com/gabrielmbmb/psychoscript-go` as `ps`. Pass a `ps.Functions` map to `Execute`. Each Go function is callable as `host.<name>` in JavaScript and returns a promise. Pass `nil` if the program needs no host functions.
+Import `github.com/gabrielmbmb/psychoscript-go` as `ps`. Pass a `ps.Globals` map to `Execute`. Each entry is a `ps.Function` or a `ps.Namespace`; namespaces may contain functions and nested namespaces and are exposed as JavaScript objects. Top-level functions are global functions, and namespace members are methods such as `tools.read(...)`. Every function takes at most one JSON argument and returns a promise. Pass `nil` if the program needs no host globals.
 
 ```go
 rt, err := ps.New(ctx, ps.Config{})
 if err != nil { return err }
 
-functions := ps.Functions{
+globals := ps.Globals{
     "double": func(_ context.Context, arg json.RawMessage) (json.RawMessage, error) {
         var in struct{ N int `json:"n"` }
         if err := json.Unmarshal(arg, &in); err != nil { return nil, err }
         return json.Marshal(in.N * 2)
     },
 }
-result, runErr := rt.Execute(ctx, `return await host.double({n: 21})`, functions)
+result, runErr := rt.Execute(ctx, `return await double({n: 21})`, globals)
 if err := errors.Join(runErr, rt.Close(context.Background())); err != nil { return err }
 fmt.Println(string(result.Value)) // 42
 ```
@@ -46,13 +46,13 @@ The first start compiles and writes the interpreter. Later processes can reuse i
 
 ### Compile once, run many times
 
-For repeated scripts, call `Compile` on an open runtime and retain the returned `*ps.Program`. It parses and compiles the program body **without executing it**. Each call to `Program.Execute` gets its own host functions, limits, clocks, randomness and JS state. Concurrent calls are supported.
+For repeated scripts, call `Compile` on an open runtime and retain the returned `*ps.Program`. It parses and compiles the program body **without executing it**. Each call to `Program.Execute` gets its own host globals, limits, clocks, randomness and JS state. Concurrent calls are supported.
 
 ```go
-program, err := rt.Compile(ctx, `return await host.double({n: 21})`)
+program, err := rt.Compile(ctx, `return await double({n: 21})`)
 if err != nil { return err }
 for range 3 {
-    result, err := program.Execute(ctx, functions)
+    result, err := program.Execute(ctx, globals)
     if err != nil { return err }
     fmt.Println(string(result.Value)) // 42
 }
@@ -64,14 +64,14 @@ Use `Runtime.Execute` for one-off scripts. For repeated use, a program normally 
 
 ## Host functions and trust
 
-- `Functions` is a case-sensitive map of names to Go callbacks. Register up to 1,024 flat ASCII identifiers (1–128 bytes); keywords, `then`, prototype names and nil handlers are rejected. Use `functions.Register(name, fn)` when assembling a map dynamically to reject duplicates. A plain Go map cannot report keys overwritten before `Execute` sees it. The registry is copied at run start; don't write to it during the copy.
-- Calls take **one JSON argument** and return a promise. Each dispatch checks the run's allowlist and budgets. Check caller authorization, argument schema, side effects and any finer policy in the callback on **every** call. Handlers run concurrently. No shell, filesystem, network, environment or application secrets are provided by default. Upstream `require` cannot load Node modules. The library does not log source or payloads; returned logs and diagnostics can contain both.
-- Handlers must observe `ctx.Done()` and transfer ownership of returned bytes. A Go error, panic or malformed JSON reply becomes a catchable `host function failed` rejection, without exception details. Budget failures are terminal. Do not rely on unawaited calls running. Early return, cancellation and `Promise.race` discard outstanding replies and cancel handlers, not their already performed side effects. Go cannot forcibly stop callbacks: a non-cooperative handler retains a global slot until it exits, even after `Execute` returns. Don't make handlers depend on work queued behind the same capacity limit.
+- `Globals` and `Namespace` are case-sensitive maps. Names must be ASCII identifiers (1–128 bytes); keywords, `then`, prototype names, nil functions and empty namespaces are rejected. Namespaces may nest up to 32 levels, and at most 1,024 functions may be registered in one call. A plain Go function with the `Function` signature may be used directly as a map value. The registry is copied at run start; don't write to the maps during the copy.
+- Calls take zero or one JSON argument and return a promise. A call with no arguments supplies `null`; calling with more than one argument or an explicit top-level `undefined` rejects. Each dispatch checks the run's authorization and budgets. Check caller authorization, argument schema, side effects and any finer policy in the callback on **every** call. Handlers run concurrently. No shell, filesystem, network, environment or application secrets are provided by default. Upstream `require` cannot load Node modules. The library does not log source or payloads; returned logs and diagnostics can contain both.
+- Handlers must observe `ctx.Done()` and transfer ownership of returned bytes. Returning a `HostError` (value or pointer, optionally wrapped) rejects the promise with a catchable error carrying its message. Other Go errors, panics and malformed JSON replies become a catchable `host function failed` rejection, without exception details. Budget failures are terminal. Do not rely on unawaited calls running. Early return, cancellation and `Promise.race` discard outstanding replies and cancel handlers, not their already performed side effects. Go cannot forcibly stop callbacks: a non-cooperative handler retains a global slot until it exits, even after `Execute` returns. Don't make handlers depend on work queued behind the same capacity limit.
 - `Result.Value` is JSON, `Logs` contains bounded console lines, `Stats` counts owner exchanges, received calls and host call payload bytes. `e, ok := errors.AsType[*ps.Error](err)` gives access to `e.Kind`: `Compile`, `JavaScript`, `HostFailure`, `Budget`, `Canceled`, `Protocol` and `Trap`. `Code`, `Line`, `Column` carry upstream diagnostics when present. `errors.Is` recognizes `context.Canceled` and `context.DeadlineExceeded`. Missing methods give JS errors, not permission to dispatch.
 
 ### Value semantics
 
-`undefined` as the final result becomes `null`; undefined object fields disappear and array entries become `null`. A top-level `undefined` argument to a host function is rejected. Nonfinite JS numbers become `null`. BigInt and cyclic values cannot cross as JSON. Use strings for opaque IDs and integers outside ±(2⁵³−1): numbers follow JS binary64 rounding. Host replies must contain one UTF-8 JSON value with unique object keys, finite representable numbers and paired Unicode escapes. A nil reply fails; return `json.RawMessage("null")` for a successful JSON null. Guest strings with lone surrogates are converted lossily by upstream. Object key order uses `preserve-order`.
+`undefined` as the final result becomes `null`; undefined object fields disappear and array entries become `null`. A top-level `undefined` argument to a host function is rejected; a call with no arguments supplies `null`. Nonfinite JS numbers become `null`. BigInt and cyclic values cannot cross as JSON. Use strings for opaque IDs and integers outside ±(2⁵³−1): numbers follow JS binary64 rounding. Host replies must contain one UTF-8 JSON value with unique object keys, finite representable numbers and paired Unicode escapes. A nil reply fails; return `json.RawMessage("null")` for a successful JSON null. Guest strings with lone surrogates are converted lossily by upstream. Object key order uses `preserve-order`.
 
 This is psychoscript's JavaScript subset, not Node or a browser. The `locale` feature is off: upstream fallback formatting uses UTC ISO dates, ordinary number strings and comparison by NFC-normalized UTF-16 units, not CLDR locale data. Each execution is independent; the library does not support TypeScript, persistent sessions or snapshots.
 

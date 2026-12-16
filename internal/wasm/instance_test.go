@@ -40,8 +40,8 @@ func TestReactor(t *testing.T) {
 		want   string
 	}{
 		{"return 6*7", 0, "42"},
-		{"return await host.f(21)", 1, "42"},
-		{"return await Promise.all([host.f(21),host.f(1)])", 2, "[42,2]"},
+		{"return await f(21)", 1, "42"},
+		{"return await Promise.all([f(21),f(1)])", 2, "[42,2]"},
 	} {
 		t.Run(tc.source, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
@@ -107,8 +107,8 @@ func newInstance(t *testing.T, engine *Engine) *Instance {
 
 func testStart(source string) Request {
 	opts := RunOptions{
-		Names: []string{"f"},
-		Run:   "test",
+		Globals: []Binding{{Name: "f"}},
+		Run:     "test",
 		Limits: Limits{
 			Steps: 5_000_000, Heap: 32 << 20, Source: 64 << 10,
 			Output: 512 << 10, Logs: 4096, Depth: 32, Calls: 64,
@@ -173,7 +173,7 @@ func testInterrupt(t *testing.T, engine *Engine) {
 
 func testMalformed(t *testing.T, engine *Engine) {
 	duplicate := testStart("return 1")
-	duplicate.Start.Names = []string{"f", "f"}
+	duplicate.Start.Globals = []Binding{{Name: "f"}, {Name: "f"}}
 	encoded, err := duplicate.encode()
 	if err != nil {
 		t.Fatal(err)
