@@ -75,7 +75,7 @@ func testCompiledImage(t *testing.T, engine *Engine) {
 	ctx := t.Context()
 	const limit = 64 << 10
 	source := "let n=0;" + strings.Repeat("n += 1;\n", 4096) + "return n"
-	image, d, err := engine.Compile(ctx, source, limit)
+	image, d, err := engine.Compile(ctx, source, limit, false)
 	if err != nil || d != nil {
 		t.Fatalf("compile: %+v %v", d, err)
 	}

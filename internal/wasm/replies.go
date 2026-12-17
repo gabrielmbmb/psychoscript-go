@@ -22,7 +22,7 @@ type Replies struct {
 // A nil or malformed value rejects only this promise, not the whole batch.
 func (r *Replies) Add(id uint64, value jsontext.Value, maxDepth int) {
 	if value == nil || !r.validResult(value, maxDepth) {
-		r.AddError(id, "")
+		r.AddError(id, "", "", nil)
 		return
 	}
 	if len(r.frame) == 0 {
@@ -44,9 +44,9 @@ func (r *Replies) Add(id uint64, value jsontext.Value, maxDepth int) {
 	r.frame = append(r.frame, '}', '}')
 }
 
-// AddError appends one failed completion. A non-empty message is carried to
-// the guest; an empty message uses the binding's generic rejection.
-func (r *Replies) AddError(id uint64, message string) {
+// AddError appends one failed completion. Empty kind and message fields use
+// the binding's generic rejection.
+func (r *Replies) AddError(id uint64, kind, message string, suggestions []string) {
 	if len(r.frame) == 0 {
 		r.frame = append(r.frame, `{"resolve":[`...)
 	} else {
@@ -55,9 +55,21 @@ func (r *Replies) AddError(id uint64, message string) {
 	r.frame = append(r.frame, `{"error":{"id":"`...)
 	r.frame = strconv.AppendUint(r.frame, id, 10)
 	r.frame = append(r.frame, '"')
+	if kind != "" {
+		if encoded, err := json.Marshal(kind); err == nil {
+			r.frame = append(r.frame, `,"kind":`...)
+			r.frame = append(r.frame, encoded...)
+		}
+	}
 	if message != "" {
 		if encoded, err := json.Marshal(message); err == nil {
 			r.frame = append(r.frame, `,"message":`...)
+			r.frame = append(r.frame, encoded...)
+		}
+	}
+	if len(suggestions) > 0 {
+		if encoded, err := json.Marshal(suggestions); err == nil {
+			r.frame = append(r.frame, `,"suggestions":`...)
 			r.frame = append(r.frame, encoded...)
 		}
 	}

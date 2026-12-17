@@ -6,36 +6,89 @@ import (
 	"maps"
 	"regexp"
 	"slices"
+	"sync/atomic"
 
 	"github.com/gabrielmbmb/psychoscript-go/internal/wasm"
 )
 
-// Function is a Go callback exposed to JavaScript. It takes at most one JSON
-// argument and returns one JSON value. A call with no arguments supplies null.
-// Callbacks may run concurrently and must honor cancellation and transfer
-// ownership of the returned bytes. Returning a [HostError] rejects the
-// JavaScript promise with its message; other errors, panics and invalid JSON
-// replies reject with "host function failed".
-type Function func(context.Context, json.RawMessage) (json.RawMessage, error)
+// Call is the host-call metadata supplied to a [Function].
+type Call struct {
+	// Key is stable across suspend and resume for the same host call.
+	Key string
 
-// HostError is returned by a [Function] to reject its JavaScript promise with
-// a catchable error carrying Message. Other Go errors do not expose their text
-// to the program.
-type HostError struct {
-	Message string
+	suspending *atomic.Bool
 }
 
-func (e HostError) Error() string { return e.Message }
+// Suspending reports whether the current run is being suspended.
+func (c Call) Suspending() bool {
+	return c.suspending != nil && c.suspending.Load()
+}
 
-// Globals maps top-level JavaScript global names to a [Function] or a
-// [Namespace]. Pass nil if the program needs no host globals.
+// Function is a Go callback exposed to JavaScript. It receives at most one
+// JSON argument and returns one JSON value. A call with no arguments supplies
+// null. Callbacks may run concurrently and must honor cancellation and transfer
+// ownership of the returned bytes. Returning a [HostError] rejects the
+// promise with its visible error fields; other errors, panics and invalid JSON
+// replies reject with "host function failed".
+type Function func(ctx context.Context, call Call, args json.RawMessage) (json.RawMessage, error)
+
+// HostError is returned by a callback to reject its JavaScript promise with
+// a catchable error. Message is the error text seen by the program; Kind and
+// Suggestions annotate the host failure for the interpreter.
+type HostError struct {
+	Kind        string
+	Message     string
+	Suggestions []string
+}
+
+func (e HostError) Error() string {
+	if e.Message != "" {
+		return e.Message
+	}
+	if e.Kind != "" {
+		return e.Kind
+	}
+	return "host function failed"
+}
+
+// IdempotentFunction is a callback that may be suspended while a call is
+// pending when Idempotent reports true for its arguments. On resume, Invoke is
+// called again with the same Call.Key and arguments.
+type IdempotentFunction struct {
+	Invoke     Function
+	Idempotent func(args json.RawMessage) bool
+}
+
+// DurableCall is the metadata supplied to a [DurableFunction]'s Wait and
+// Cancel callbacks.
+type DurableCall struct {
+	Call
+	Args json.RawMessage
+}
+
+// DurableFunction is work that survives suspension without repeating side
+// effects. Start runs once and returns JSON stored in the snapshot. Wait runs
+// again after resume to obtain the result. Cancel is intended to run when a
+// run ends without consuming the result; the current WASM bridge drops pending
+// cancellation work because upstream cannot wait for host I/O on wasm32.
+type DurableFunction struct {
+	Start  Function
+	Wait   func(ctx context.Context, call DurableCall, state json.RawMessage) (json.RawMessage, error)
+	Cancel func(ctx context.Context, call DurableCall, state json.RawMessage) error
+}
+
+// Globals maps top-level JavaScript global names to a [Function],
+// [IdempotentFunction], [DurableFunction], or nested [Namespace].
 type Globals map[string]any
 
-// Namespace maps JavaScript property names to [Function] or nested [Namespace]
-// values. It is exposed to JavaScript as an object.
+// Namespace maps JavaScript property names to callbacks or nested namespaces.
 type Namespace map[string]any
 
 const (
+	hostKindFunction   = ""
+	hostKindIdempotent = "idempotent"
+	hostKindDurable    = "durable"
+
 	maxFunctions      = 1024
 	maxNamespaceDepth = 32
 )
@@ -62,8 +115,15 @@ func reserved(name string) bool {
 	}
 }
 
+type hostFunction struct {
+	kind       string
+	invoke     Function
+	idempotent func(args json.RawMessage) bool
+	durable    DurableFunction
+}
+
 // functionSet is the flat path table used by the scheduler for one run.
-type functionSet map[string]Function
+type functionSet map[string]hostFunction
 
 // snapshot validates globals and returns both the flat path table used by the
 // scheduler and the binding tree sent to the guest.
@@ -84,10 +144,41 @@ func asFunction(value any) (Function, bool) {
 	switch fn := value.(type) {
 	case Function:
 		return fn, fn != nil
-	case func(context.Context, json.RawMessage) (json.RawMessage, error):
+	case func(context.Context, Call, json.RawMessage) (json.RawMessage, error):
 		return Function(fn), fn != nil
 	default:
 		return nil, false
+	}
+}
+
+func asHostFunction(value any) (hostFunction, bool) {
+	switch value := value.(type) {
+	case IdempotentFunction:
+		if value.Invoke == nil || value.Idempotent == nil {
+			return hostFunction{}, false
+		}
+		return hostFunction{kind: hostKindIdempotent, invoke: value.Invoke, idempotent: value.Idempotent}, true
+	case *IdempotentFunction:
+		if value == nil || value.Invoke == nil || value.Idempotent == nil {
+			return hostFunction{}, false
+		}
+		return asHostFunction(*value)
+	case DurableFunction:
+		if value.Start == nil || value.Wait == nil || value.Cancel == nil {
+			return hostFunction{}, false
+		}
+		return hostFunction{kind: hostKindDurable, durable: value}, true
+	case *DurableFunction:
+		if value == nil || value.Start == nil || value.Wait == nil || value.Cancel == nil {
+			return hostFunction{}, false
+		}
+		return asHostFunction(*value)
+	default:
+		fn, ok := asFunction(value)
+		if !ok {
+			return hostFunction{}, false
+		}
+		return hostFunction{invoke: fn}, true
 	}
 }
 
@@ -116,7 +207,7 @@ func snapshotNamespace(entries map[string]any, prefix string, depth int, functio
 			}
 			bindings = append(bindings, wasm.Binding{Name: name, Namespace: children})
 		default:
-			fn, ok := asFunction(value)
+			fn, ok := asHostFunction(value)
 			if !ok {
 				return nil, fail(HostFailure, "invalid global binding")
 			}
@@ -128,7 +219,8 @@ func snapshotNamespace(entries map[string]any, prefix string, depth int, functio
 				return nil, fail(HostFailure, "duplicate global binding")
 			}
 			functions[path] = fn
-			bindings = append(bindings, wasm.Binding{Name: name})
+			binding := wasm.Binding{Name: name, Kind: fn.kind}
+			bindings = append(bindings, binding)
 		}
 	}
 	return bindings, nil

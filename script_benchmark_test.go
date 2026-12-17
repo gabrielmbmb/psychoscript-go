@@ -7,7 +7,7 @@ import (
 
 // Use identical programs and callback registrations on both execution paths.
 // Report preparation separately; no JS runs during Compile.
-func BenchmarkProgram(b *testing.B) {
+func BenchmarkScript(b *testing.B) {
 	r := newRuntime(b, Config{Steps: 10_000_000})
 	functions := Globals{"echo": echo}
 	for _, tc := range []struct{ name, source, want string }{
@@ -17,14 +17,14 @@ func BenchmarkProgram(b *testing.B) {
 		{"Source32KiB", "let n=0;" + strings.Repeat("n += 1;\n", 4096) + "return n", "4096"},
 	} {
 		b.Run(tc.name, func(b *testing.B) {
-			p, err := r.Compile(b.Context(), tc.source)
+			p, err := r.Compile(b.Context(), tc.source, CompileOptions{})
 			if err != nil {
 				b.Fatal(err)
 			}
 			b.Run("Compile", func(b *testing.B) {
 				b.ReportAllocs()
 				for b.Loop() {
-					if _, err := r.Compile(b.Context(), tc.source); err != nil {
+					if _, err := r.Compile(b.Context(), tc.source, CompileOptions{}); err != nil {
 						b.Fatal(err)
 					}
 				}
@@ -37,9 +37,9 @@ func BenchmarkProgram(b *testing.B) {
 						var result Result
 						var err error
 						if mode == "Direct" {
-							result, err = r.Execute(b.Context(), tc.source, functions)
+							result, err = r.Execute(b.Context(), tc.source, execOpts(functions))
 						} else {
-							result, err = p.Execute(b.Context(), functions)
+							result, err = p.Execute(b.Context(), execOpts(functions))
 						}
 						if err != nil || string(result.Value) != tc.want {
 							b.Fatalf("want %s, got %s: %v", tc.want, result.Value, err)

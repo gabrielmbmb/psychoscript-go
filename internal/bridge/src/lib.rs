@@ -1,6 +1,7 @@
 use psychoscript::{
-    Code, Compiled, Diagnostic, DiagnosticKind, Failure, HostFunction, HostResult, HostValue,
-    Interrupted, Limits, Outcome, ProgramOptions, Runtime,
+    Call as PsCall, Code, CompileOptions, Compiled, Data, Diagnostic, DiagnosticKind, DurableCall,
+    DurableFunction, Failure, HostFunction, HostResult, HostValue, Interrupted, Limits, Outcome,
+    ProgramOptions, RunOutcome, Runtime, Snapshot, SuspendError as PsSuspendError, Suspender,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -18,6 +19,10 @@ use std::{
 };
 
 const FRAME: usize = 1 << 20;
+// Snapshots cross the ABI as a JSON string inside the terminal response. A
+// JSON snapshot expands by at most 2x when embedded as a string (quotes and
+// backslashes), so a third of the frame leaves room for the envelope.
+const MAX_SNAPSHOT_BYTES: usize = FRAME / 3;
 const MAX_FUNCTIONS: usize = 1024;
 const MAX_GLOBAL_DEPTH: usize = 64;
 
@@ -151,6 +156,8 @@ impl psychoscript::RandomProvider for SystemRandom {
 struct Global {
     name: String,
     #[serde(default)]
+    kind: Option<String>,
+    #[serde(default)]
     namespace: Option<Vec<Global>>,
 }
 
@@ -160,11 +167,15 @@ enum Request {
     Compile {
         source: String,
         max_source_bytes: usize,
+        #[serde(default)]
+        typescript: bool,
     },
     Run {
         run: String,
         #[serde(default)]
         globals: Vec<Global>,
+        #[serde(default)]
+        bindings: BTreeMap<String, Value>,
         limits: Budget,
     },
     Start {
@@ -172,11 +183,26 @@ enum Request {
         run: String,
         #[serde(default)]
         globals: Vec<Global>,
+        #[serde(default)]
+        bindings: BTreeMap<String, Value>,
+        #[serde(default)]
+        typescript: bool,
         limits: Budget,
+    },
+    Resume {
+        state: String,
+        #[serde(default)]
+        globals: Vec<Global>,
+        limits: Budget,
+    },
+    Suspend {
+        #[serde(default)]
+        max_bytes: Option<usize>,
     },
     Poll,
     Resolve(Vec<Reply>),
 }
+
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Budget {
@@ -188,6 +214,7 @@ struct Budget {
     source: usize,
     calls: usize,
 }
+
 #[derive(Deserialize)]
 #[serde(rename_all = "lowercase", deny_unknown_fields)]
 enum Reply {
@@ -198,7 +225,11 @@ enum Reply {
     Error {
         id: String,
         #[serde(default)]
+        kind: Option<String>,
+        #[serde(default)]
         message: Option<String>,
+        #[serde(default)]
+        suggestions: Vec<String>,
     },
 }
 
@@ -207,10 +238,14 @@ struct Slot {
     waker: Option<Waker>,
     result: Option<HostResult>,
 }
+
 struct Call<'a> {
     id: &'a str,
     name: &'a str,
-    arg: Value,
+    key: &'a str,
+    phase: &'a str,
+    arg: &'a Value,
+    state: Option<&'a Value>,
 }
 
 #[derive(Default)]
@@ -237,21 +272,34 @@ impl Queue {
         serde_json::to_writer(&mut self.calls, call.id)?;
         self.calls.write_all(br#","name":"#)?;
         serde_json::to_writer(&mut self.calls, call.name)?;
+        self.calls.write_all(br#","key":"#)?;
+        serde_json::to_writer(&mut self.calls, call.key)?;
+        self.calls.write_all(br#","phase":"#)?;
+        serde_json::to_writer(&mut self.calls, call.phase)?;
         self.calls.write_all(br#","arg":"#)?;
-        self.calls.value(&call.arg)?;
+        self.calls.value(call.arg)?;
+        if let Some(state) = call.state {
+            self.calls.write_all(br#","state":"#)?;
+            self.calls.value(state)?;
+        }
         self.calls.write_all(b"}")
     }
 
-    fn pending(&mut self, ready: bool) -> io::Result<Vec<u8>> {
+    fn pending(&mut self, ready: bool, suspend_error: Option<&Value>) -> io::Result<Vec<u8>> {
         let mut frame = std::mem::take(&mut self.calls);
         if frame.0.is_empty() {
             frame.write_all(Self::PREFIX)?;
         }
-        frame.write_all(if ready {
-            br#"],"status":"ready"}"#
-        } else {
-            br#"],"status":"waiting"}"#
-        })?;
+        frame.write_all(br#"],"status":""#)?;
+        frame.write_all(if ready { b"ready" } else { b"waiting" })?;
+        frame.write_all(b"\"")?;
+        if let Some(error) = suspend_error {
+            let encoded =
+                serde_json::to_vec(error).map_err(|_| io::Error::other("suspend error"))?;
+            frame.write_all(br#","suspend_error":"#)?;
+            frame.write_all(&encoded)?;
+        }
+        frame.write_all(b"}")?;
         Ok(frame.0)
     }
 }
@@ -261,11 +309,35 @@ fn reject(message: &'static str) -> HostValue {
     Failure::new("HostError", message).into()
 }
 
-fn reject_message(message: String) -> HostValue {
-    Failure::new("HostError", message).into()
+fn reject_reply(kind: Option<&str>, message: Option<&str>, suggestions: &[String]) -> HostValue {
+    let kind = kind.filter(|s| !s.is_empty()).unwrap_or("HostError");
+    let message = message
+        .filter(|s| !s.is_empty())
+        .unwrap_or("host function failed");
+    let mut failure = Failure::new(kind, message.to_owned());
+    if !suggestions.is_empty() {
+        failure = failure.suggestions(suggestions.iter().cloned());
+    }
+    failure.into()
 }
 
-async fn invoke(shared: Shared, name: String, args: Vec<HostValue>, max: usize) -> HostResult {
+struct HostRequest {
+    name: String,
+    key: String,
+    phase: &'static str,
+    arg: Value,
+    state: Option<Value>,
+}
+
+fn normalize_args(args: &[HostValue]) -> Result<Value, HostValue> {
+    match args {
+        [] => Ok(Value::Null),
+        [arg] => arg.to_json().ok_or_else(|| reject("invalid argument")),
+        _ => Err(reject("expected at most one JSON argument")),
+    }
+}
+
+async fn invoke(shared: Shared, request: HostRequest, max: usize) -> HostResult {
     let id = {
         let mut q = shared.lock().unwrap();
         q.count += 1;
@@ -273,16 +345,14 @@ async fn invoke(shared: Shared, name: String, args: Vec<HostValue>, max: usize) 
             q.overflow = true;
             return Err(reject("call limit"));
         }
-        let arg = match args.as_slice() {
-            [] => Value::Null,
-            [arg] => arg.to_json().ok_or_else(|| reject("invalid argument"))?,
-            _ => return Err(reject("expected at most one JSON argument")),
-        };
         let id = q.count.to_string();
         let call = Call {
             id: &id,
-            name: &name,
-            arg,
+            name: &request.name,
+            key: &request.key,
+            phase: request.phase,
+            arg: &request.arg,
+            state: request.state.as_ref(),
         };
         if q.push(call).is_err() {
             q.overflow = true;
@@ -305,6 +375,28 @@ async fn invoke(shared: Shared, name: String, args: Vec<HostValue>, max: usize) 
     .await
 }
 
+async fn invoke_call(
+    shared: Shared,
+    name: String,
+    call: PsCall,
+    args: Vec<HostValue>,
+    max: usize,
+) -> HostResult {
+    let arg = normalize_args(&args)?;
+    invoke(
+        shared,
+        HostRequest {
+            name,
+            key: call.key(),
+            phase: "call",
+            arg,
+            state: None,
+        },
+        max,
+    )
+    .await
+}
+
 #[derive(Default)]
 struct Signal(AtomicBool);
 impl Wake for Signal {
@@ -320,10 +412,22 @@ enum Response {
 }
 
 struct Driver {
-    future: Pin<Box<dyn Future<Output = Result<Outcome, Interrupted>>>>,
+    future: Pin<Box<dyn Future<Output = Result<RunOutcome, Interrupted>>>>,
+    suspender: Suspender,
     queue: Shared,
     signal: Arc<Signal>,
     ready: bool,
+    suspend_error: Option<Value>,
+    immediate: Option<RunOutcome>,
+}
+
+fn valid_budget(b: &Budget) -> bool {
+    b.steps != 0
+        && b.heap != 0
+        && b.output != 0
+        && b.source != 0
+        && b.calls != 0
+        && (1..=64).contains(&b.depth)
 }
 
 fn valid_globals(entries: &[Global], depth: usize, count: &mut usize) -> bool {
@@ -337,11 +441,19 @@ fn valid_globals(entries: &[Global], depth: usize, count: &mut usize) -> bool {
         }
         match &entry.namespace {
             Some(children) => {
-                if children.is_empty() || !valid_globals(children, depth + 1, count) {
+                if entry.kind.is_some()
+                    || children.is_empty()
+                    || !valid_globals(children, depth + 1, count)
+                {
                     return false;
                 }
             }
             None => {
+                if let Some(kind) = entry.kind.as_deref()
+                    && !matches!(kind, "function" | "idempotent" | "durable")
+                {
+                    return false;
+                }
                 *count += 1;
                 if *count > MAX_FUNCTIONS {
                     return false;
@@ -360,6 +472,101 @@ fn join_path(prefix: &str, name: &str) -> String {
     }
 }
 
+fn host_value(kind: Option<&str>, path: String, queue: &Shared, calls: usize) -> HostValue {
+    match kind.unwrap_or("function") {
+        "function" | "idempotent" => {
+            let idempotent = kind == Some("idempotent");
+            let q = queue.clone();
+            let mut function = HostFunction::new_async(move |args, call: PsCall| {
+                let q = q.clone();
+                let name = path.clone();
+                async move { invoke_call(q, name, call, args, calls).await }
+            });
+            if idempotent {
+                function = function.idempotent();
+            }
+            function.into()
+        }
+        "durable" => {
+            let start_queue = queue.clone();
+            let start_path = path.clone();
+            let start = move |args: Vec<HostValue>, call: PsCall| {
+                let q = start_queue.clone();
+                let name = start_path.clone();
+                async move {
+                    let key = call.key();
+                    let arg = normalize_args(&args)?;
+                    let value = invoke(
+                        q,
+                        HostRequest {
+                            name,
+                            key,
+                            phase: "start",
+                            arg,
+                            state: None,
+                        },
+                        calls,
+                    )
+                    .await?;
+                    let json = value
+                        .to_json()
+                        .ok_or_else(|| reject("invalid durable state"))?;
+                    Ok(Data::from_json(&json))
+                }
+            };
+            let wait_queue = queue.clone();
+            let wait_path = path.clone();
+            let wait = move |data: Data, call: DurableCall| {
+                let q = wait_queue.clone();
+                let name = wait_path.clone();
+                async move {
+                    let key = call.call.key();
+                    let arg = normalize_args(&call.args)?;
+                    let state = data.to_json();
+                    invoke(
+                        q,
+                        HostRequest {
+                            name,
+                            key,
+                            phase: "wait",
+                            arg,
+                            state: Some(state),
+                        },
+                        calls,
+                    )
+                    .await
+                }
+            };
+            let cancel_queue = queue.clone();
+            let cancel_path = path;
+            let cancel = move |data: Data, call: DurableCall| {
+                let q = cancel_queue.clone();
+                let name = cancel_path.clone();
+                async move {
+                    let key = call.call.key();
+                    if let Ok(arg) = normalize_args(&call.args) {
+                        let state = data.to_json();
+                        let _ = invoke(
+                            q,
+                            HostRequest {
+                                name,
+                                key,
+                                phase: "cancel",
+                                arg,
+                                state: Some(state),
+                            },
+                            calls,
+                        )
+                        .await;
+                    }
+                }
+            };
+            DurableFunction::new(start, wait, cancel).into()
+        }
+        _ => Failure::new("HostError", "invalid binding kind").into(),
+    }
+}
+
 fn host_globals(
     entries: &[Global],
     prefix: &str,
@@ -372,29 +579,86 @@ fn host_globals(
             let path = join_path(prefix, &entry.name);
             let value = match &entry.namespace {
                 Some(children) => HostValue::object(host_globals(children, &path, queue, calls)),
-                None => {
-                    let q = queue.clone();
-                    let key = path.clone();
-                    let f = HostFunction::new_async(move |args, _| {
-                        invoke(q.clone(), key.clone(), args, calls)
-                    });
-                    f.into()
-                }
+                None => host_value(entry.kind.as_deref(), path, queue, calls),
             };
             (entry.name.clone(), value)
         })
         .collect()
 }
 
+fn limits_for(b: &Budget) -> Limits {
+    Limits {
+        max_steps: Some(b.steps),
+        max_heap_bytes: Some(b.heap),
+        max_source_bytes: Some(b.source),
+        max_result_bytes: Some(b.output),
+        max_output_bytes: Some(b.logs),
+        max_value_depth: Some(b.depth),
+        ..Default::default()
+    }
+}
+
+fn runtime_for(globals: Vec<(String, HostValue)>, b: &Budget) -> Runtime {
+    Runtime::make()
+        .random(SystemRandom)
+        .globals(move |_| globals.clone())
+        .limits(limits_for(b))
+}
+
+fn suspend_error_json(error: PsSuspendError) -> Value {
+    json!({
+        "message": error.message,
+        "running": error.running.into_iter().map(|call| json!({
+            "key": call.key,
+            "path": call.path,
+        })).collect::<Vec<_>>(),
+    })
+}
+
+fn suspended_value(state: &Snapshot) -> Value {
+    match String::from_utf8(psychoscript::to_bytes(state)) {
+        Ok(state) => json!({"status":"suspended","state":state}),
+        Err(_) => {
+            json!({"status":"failed","error":{"kind":"protocol","message":"invalid snapshot encoding"}})
+        }
+    }
+}
+
+fn terminal_outcome(outcome: RunOutcome) -> Response {
+    match outcome {
+        RunOutcome::Done(outcome) => Response::Terminal(finish(outcome)),
+        RunOutcome::Suspended(suspended) => Response::Terminal(suspended_value(&suspended.state)),
+    }
+}
+
+enum ResumeFailure {
+    Protocol,
+    Snapshot(String),
+}
+
 impl Driver {
-    fn start(code: Code<'_>, run: String, globals: Vec<Global>, b: Budget) -> Option<Self> {
-        if b.steps == 0
-            || b.heap == 0
-            || b.output == 0
-            || b.source == 0
-            || b.calls == 0
-            || !(1..=64).contains(&b.depth)
-        {
+    fn from_program(program: psychoscript::Program, queue: Shared) -> Self {
+        let suspender = program.suspender();
+        Self {
+            future: Box::pin(program.run_resumable_async()),
+            suspender,
+            queue,
+            signal: Arc::default(),
+            ready: true,
+            suspend_error: None,
+            immediate: None,
+        }
+    }
+
+    fn start(
+        code: Code<'_>,
+        run: String,
+        globals: Vec<Global>,
+        bindings: BTreeMap<String, Value>,
+        typescript: bool,
+        b: Budget,
+    ) -> Option<Self> {
+        if !valid_budget(&b) {
             return None;
         }
         let mut count = 0;
@@ -403,25 +667,47 @@ impl Driver {
         }
         let queue = Shared::default();
         let globals = host_globals(&globals, "", &queue, b.calls);
-        let runtime = Runtime::make()
-            .random(SystemRandom)
-            .globals(move |_| globals.clone())
-            .limits(Limits {
-                max_steps: Some(b.steps),
-                max_heap_bytes: Some(b.heap),
-                max_source_bytes: Some(b.source),
-                max_result_bytes: Some(b.output),
-                max_output_bytes: Some(b.logs),
-                max_value_depth: Some(b.depth),
-                ..Default::default()
-            });
-        let program = runtime.program(code, &ProgramOptions::new().run_id(run));
-        Some(Self {
-            future: Box::pin(program.run_async()),
-            queue,
-            signal: Arc::default(),
-            ready: true,
-        })
+        let runtime = runtime_for(globals, &b);
+        let mut options = ProgramOptions::new().run_id(run);
+        if typescript {
+            options = options.typescript(true);
+        }
+        if !bindings.is_empty() {
+            options = options.bindings(
+                bindings
+                    .into_iter()
+                    .map(|(name, value)| (name, Data::from_json(&value))),
+            );
+        }
+        let program = runtime.program(code, &options);
+        Some(Self::from_program(program, queue))
+    }
+
+    fn resume(state: &str, globals: Vec<Global>, b: Budget) -> Result<Self, ResumeFailure> {
+        if !valid_budget(&b) {
+            return Err(ResumeFailure::Protocol);
+        }
+        let mut count = 0;
+        if !valid_globals(&globals, 0, &mut count) {
+            return Err(ResumeFailure::Protocol);
+        }
+        let queue = Shared::default();
+        let globals = host_globals(&globals, "", &queue, b.calls);
+        let runtime = runtime_for(globals, &b);
+        let program = runtime
+            .resume_bytes(state.as_bytes())
+            .map_err(|error| ResumeFailure::Snapshot(error.message))?;
+        Ok(Self::from_program(program, queue))
+    }
+
+    fn request_suspend(&mut self, max_bytes: Option<usize>) {
+        let max_bytes =
+            Some(max_bytes.map_or(MAX_SNAPSHOT_BYTES, |limit| limit.min(MAX_SNAPSHOT_BYTES)));
+        match self.suspender.request(max_bytes) {
+            Ok(None) => {}
+            Ok(Some(outcome)) => self.immediate = Some(outcome),
+            Err(error) => self.suspend_error = Some(suspend_error_json(error)),
+        }
     }
 
     fn resolve(&mut self, replies: Vec<Reply>) -> Option<()> {
@@ -434,13 +720,19 @@ impl Driver {
             for reply in replies {
                 let (id, result) = match reply {
                     Reply::Ok { id, value } => (id, Ok(HostValue::from_json(&value))),
-                    Reply::Error { id, message } => {
-                        let failure = match message {
-                            Some(message) if !message.is_empty() => reject_message(message),
-                            _ => reject("host function failed"),
-                        };
-                        (id, Err(failure))
-                    }
+                    Reply::Error {
+                        id,
+                        kind,
+                        message,
+                        suggestions,
+                    } => (
+                        id,
+                        Err(reject_reply(
+                            kind.as_deref(),
+                            message.as_deref(),
+                            &suggestions,
+                        )),
+                    ),
                 };
                 let slot = queue.slots.get_mut(&id)?;
                 wakes.push(slot.waker.take()?);
@@ -454,22 +746,39 @@ impl Driver {
     }
 
     fn step(&mut self) -> Response {
+        if let Some(outcome) = self.immediate.take() {
+            return terminal_outcome(outcome);
+        }
         self.signal.0.store(false, Ordering::Relaxed);
         let waker = Waker::from(self.signal.clone());
         let poll = self.future.as_mut().poll(&mut Context::from_waker(&waker));
+        if let Some(reply) = self.suspender.take_reply() {
+            match reply {
+                Err(error) => self.suspend_error = Some(suspend_error_json(error)),
+                Ok(outcome) => {
+                    if !matches!(poll, Poll::Ready(_)) {
+                        self.immediate = Some(outcome);
+                    }
+                }
+            }
+        }
         let mut queue = self.queue.lock().unwrap();
         if queue.overflow {
             return failure("budget", "call or frame limit");
         }
         match poll {
-            Poll::Ready(Ok(outcome)) => Response::Terminal(finish(outcome)),
+            Poll::Ready(Ok(RunOutcome::Done(outcome))) => Response::Terminal(finish(outcome)),
+            Poll::Ready(Ok(RunOutcome::Suspended(suspended))) => {
+                Response::Terminal(suspended_value(&suspended.state))
+            }
             Poll::Ready(Err(_)) => failure("trap", "program interrupted"),
             Poll::Pending => {
                 self.ready = self.signal.0.load(Ordering::Relaxed);
                 if !self.ready && queue.slots.is_empty() {
                     return failure("js", "pending without a wake source");
                 }
-                match queue.pending(self.ready) {
+                let suspend_error = self.suspend_error.take();
+                match queue.pending(self.ready, suspend_error.as_ref()) {
                     Ok(bytes) => Response::Pending(bytes),
                     Err(_) => failure("budget", "response frame limit"),
                 }
@@ -481,6 +790,7 @@ impl Driver {
 fn failure(kind: &str, message: &str) -> Response {
     Response::Terminal(json!({"status":"failed","error":{"kind":kind,"message":message}}))
 }
+
 fn finish(outcome: Outcome) -> Value {
     let mut response = match outcome.json() {
         Ok(value) => {
@@ -524,12 +834,14 @@ impl Reactor {
             Request::Compile {
                 source,
                 max_source_bytes,
+                typescript,
             } if matches!(self, Self::Fresh) && max_source_bytes > 0 => {
                 let runtime = Runtime::make().limits(Limits {
                     max_source_bytes: Some(max_source_bytes),
                     ..Default::default()
                 });
-                match runtime.compile(&source) {
+                let options = CompileOptions::new().typescript(typescript);
+                match runtime.compile_with(&source, &options) {
                     Ok(compiled) => {
                         *self = Self::Compiled(compiled);
                         return Some(Response::Compiled);
@@ -540,6 +852,7 @@ impl Reactor {
             Request::Run {
                 run,
                 globals,
+                bindings,
                 limits,
             } => {
                 let Self::Compiled(compiled) = self else {
@@ -552,6 +865,8 @@ impl Reactor {
                     Code::Compiled(compiled),
                     run,
                     globals,
+                    bindings,
+                    false,
                     limits,
                 )?);
             }
@@ -559,9 +874,38 @@ impl Reactor {
                 source,
                 run,
                 globals,
+                bindings,
+                typescript,
                 limits,
             } if matches!(self, Self::Fresh) => {
-                *self = Self::Running(Driver::start(Code::Source(&source), run, globals, limits)?);
+                *self = Self::Running(Driver::start(
+                    Code::Source(&source),
+                    run,
+                    globals,
+                    bindings,
+                    typescript,
+                    limits,
+                )?);
+            }
+            Request::Resume {
+                state,
+                globals,
+                limits,
+            } if matches!(self, Self::Fresh) => match Driver::resume(&state, globals, limits) {
+                Ok(driver) => *self = Self::Running(driver),
+                Err(ResumeFailure::Protocol) => return None,
+                Err(ResumeFailure::Snapshot(message)) => {
+                    return Some(Response::Terminal(json!({
+                        "status":"failed",
+                        "error":{"kind":"snapshot","message":message}
+                    })));
+                }
+            },
+            Request::Suspend { max_bytes } => {
+                let Self::Running(driver) = self else {
+                    return None;
+                };
+                driver.request_suspend(max_bytes);
             }
             Request::Poll if matches!(self, Self::Running(driver) if driver.ready) => (),
             Request::Resolve(replies) => {
@@ -614,7 +958,7 @@ thread_local! {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn ps_abi_version() -> u32 {
-    5
+    6
 }
 
 // Compile a constant to initialize upstream's process-local built-in image
@@ -663,25 +1007,51 @@ mod tests {
     #[test]
     fn pending_frames_contain_only_new_calls() {
         let mut queue = Queue::default();
+        let arg = json!({"msg": "a\"b\nλ"});
         for id in ["1", "2"] {
             queue
                 .push(Call {
                     id,
                     name: "echo",
-                    arg: json!({"msg": "a\"b\nλ"}),
+                    key: "run:1",
+                    phase: "call",
+                    arg: &arg,
+                    state: None,
                 })
                 .unwrap();
         }
-        let frame: Value = serde_json::from_slice(&queue.pending(false).unwrap()).unwrap();
+        let frame: Value = serde_json::from_slice(&queue.pending(false, None).unwrap()).unwrap();
         assert_eq!(
             frame,
             json!({"status":"waiting","calls":[
-                {"id":"1","name":"echo","arg":{"msg":"a\"b\nλ"}},
-                {"id":"2","name":"echo","arg":{"msg":"a\"b\nλ"}}
+                {"id":"1","name":"echo","key":"run:1","phase":"call","arg":{"msg":"a\"b\nλ"}},
+                {"id":"2","name":"echo","key":"run:1","phase":"call","arg":{"msg":"a\"b\nλ"}}
             ]})
         );
-        let frame: Value = serde_json::from_slice(&queue.pending(true).unwrap()).unwrap();
+        let frame: Value = serde_json::from_slice(&queue.pending(true, None).unwrap()).unwrap();
         assert_eq!(frame, json!({"status":"ready","calls":[]}));
+    }
+
+    #[test]
+    fn pending_frame_includes_suspend_error() {
+        let mut queue = Queue::default();
+        let error = json!({
+            "message": "The run can't be suspended while f is running.",
+            "running": [{"key": "run:1", "path": "f"}],
+        });
+        let frame = queue.pending(false, Some(&error)).unwrap();
+        let frame: Value = serde_json::from_slice(&frame).unwrap();
+        assert_eq!(
+            frame,
+            json!({
+                "status": "waiting",
+                "calls": [],
+                "suspend_error": {
+                    "message": "The run can't be suspended while f is running.",
+                    "running": [{"key": "run:1", "path": "f"}],
+                },
+            })
+        );
     }
 
     #[test]
@@ -725,7 +1095,7 @@ mod tests {
         assert!(frame.0.len() <= FRAME);
         let mut queue = Queue::default();
         queue.calls.write_all(&vec![b'x'; FRAME]).unwrap();
-        assert!(queue.pending(false).is_err());
+        assert!(queue.pending(false, None).is_err());
     }
 
     #[test]
@@ -785,8 +1155,10 @@ mod tests {
         };
         let globals = vec![Global {
             name: "tools".into(),
+            kind: None,
             namespace: Some(vec![Global {
                 name: "echo".into(),
+                kind: None,
                 namespace: None,
             }]),
         }];
@@ -794,6 +1166,8 @@ mod tests {
             r#"try { await tools.echo() } catch (e) { return e.message }"#.into(),
             "a".into(),
             globals,
+            BTreeMap::new(),
+            false,
             budget,
         )
         .unwrap();
@@ -809,7 +1183,9 @@ mod tests {
             driver
                 .resolve(vec![Reply::Error {
                     id,
+                    kind: None,
                     message: Some("denied".into()),
+                    suggestions: Vec::new(),
                 }])
                 .is_some()
         );
@@ -835,24 +1211,36 @@ mod tests {
             vec![
                 Global {
                     name: "f".into(),
+                    kind: None,
                     namespace: None,
                 },
                 Global {
                     name: "f".into(),
+                    kind: None,
                     namespace: None,
                 },
             ],
             vec![Global {
                 name: "tools".into(),
+                kind: None,
                 namespace: Some(Vec::new()),
             }],
             vec![Global {
                 name: String::new(),
+                kind: None,
                 namespace: None,
             }],
         ] {
             assert!(
-                Driver::start("return 1".into(), "a".into(), globals, budget.clone()).is_none()
+                Driver::start(
+                    "return 1".into(),
+                    "a".into(),
+                    globals,
+                    BTreeMap::new(),
+                    false,
+                    budget.clone(),
+                )
+                .is_none()
             );
         }
     }
@@ -865,8 +1253,11 @@ mod tests {
                 "a".into(),
                 vec![Global {
                     name: "f".into(),
+                    kind: None,
                     namespace: None,
                 }],
+                BTreeMap::new(),
+                false,
                 Budget {
                     steps: 10000,
                     heap: 32 << 20,
@@ -889,7 +1280,9 @@ mod tests {
                         ids.into_iter()
                             .map(|id| Reply::Error {
                                 id: id.into(),
+                                kind: None,
                                 message: None,
+                                suggestions: Vec::new(),
                             })
                             .collect()
                     )

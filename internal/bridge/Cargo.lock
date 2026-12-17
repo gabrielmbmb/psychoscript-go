@@ -701,7 +701,6 @@ dependencies = [
 [[package]]
 name = "psychoscript"
 version = "0.9.0"
-source = "git+https://github.com/anomalyco/psychoscript?rev=0dec2e3196072e559439b90e69416b3b641874e3#0dec2e3196072e559439b90e69416b3b641874e3"
 dependencies = [
  "hashbrown",
  "icu_locale_core",

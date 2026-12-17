@@ -57,15 +57,16 @@ func TestLargeMixedBatch(t *testing.T) {
 
 func TestErrorMessages(t *testing.T) {
 	var replies Replies
-	replies.AddError(1, "")
-	replies.AddError(2, `boom "quoted"`)
+	replies.AddError(1, "", "", nil)
+	replies.AddError(2, "", `boom "quoted"`, nil)
+	replies.AddError(3, "Denied", "nope", []string{"try read"})
 	frame, err := replies.Request().encode()
 	if err != nil {
 		t.Fatal(err)
 	}
 	got := make([]byte, frame.size())
 	frame.copyTo(got)
-	const want = `{"resolve":[{"error":{"id":"1"}},{"error":{"id":"2","message":"boom \"quoted\""}}]}`
+	const want = `{"resolve":[{"error":{"id":"1"}},{"error":{"id":"2","message":"boom \"quoted\""}},{"error":{"id":"3","kind":"Denied","message":"nope","suggestions":["try read"]}}]}`
 	if string(got) != want {
 		t.Fatalf("got %s, want %s", got, want)
 	}

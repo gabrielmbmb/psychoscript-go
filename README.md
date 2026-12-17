@@ -33,7 +33,7 @@ func main() {
 
     globals := ps.Globals{
         "tools": ps.Namespace{
-            "double": func(_ context.Context, arg json.RawMessage) (json.RawMessage, error) {
+            "double": func(_ context.Context, _ ps.Call, arg json.RawMessage) (json.RawMessage, error) {
                 var n int
                 if err := json.Unmarshal(arg, &n); err != nil {
                     return nil, err
@@ -43,7 +43,9 @@ func main() {
         },
     }
 
-    result, err := rt.Execute(ctx, `return await tools.double(21)`, globals)
+    result, err := rt.Execute(ctx, `return await tools.double(21)`, ps.ExecuteOptions{
+        RunOptions: ps.RunOptions{Globals: globals},
+    })
     if err != nil {
         panic(err)
     }
@@ -53,7 +55,7 @@ func main() {
 
 Reuse the runtime across calls. Each execution gets fresh JavaScript state and no direct access to the filesystem, network or environment. [Resource limits](docs/usage.md#limits) apply by default.
 
-For repeated scripts, [compile once](docs/usage.md#compile-once-run-many-times) with `rt.Compile` and reuse the program across concurrent calls. To speed up process restarts, set [`CompilationCacheDir`](docs/usage.md#faster-startup-across-process-restarts) to a trusted, private directory. It stores compiled interpreter code, never your JavaScript.
+Scripts can also be compiled once, run as one-shot resumable [Programs](docs/usage.md#resumable-programs), suspended to an opaque snapshot, and resumed later in the same or another process built with the same WASM artifact. Host callbacks can be idempotent or durable across suspension.
 
 [Go API and limits](docs/usage.md) · [Build and benchmarks](docs/wasm.md) · [WASM ABI](docs/abi.md)
 

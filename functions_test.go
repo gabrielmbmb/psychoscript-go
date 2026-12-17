@@ -1,6 +1,8 @@
 package psychoscript
 
 import (
+	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"testing"
@@ -21,7 +23,7 @@ func TestGlobals(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, path := range []string{"echo", "tools.read", "tools.nested.write"} {
-		if functions[path] == nil {
+		if _, ok := functions[path]; !ok {
 			t.Errorf("missing function at %q", path)
 		}
 	}
@@ -62,4 +64,46 @@ func TestGlobals(t *testing.T) {
 	}
 	_, _, err = (Globals{"root": deep}).snapshot()
 	expectKind(t, err, HostFailure)
+}
+
+func TestHostFunctionKinds(t *testing.T) {
+	idempotent := func(json.RawMessage) bool { return true }
+	durable := DurableFunction{
+		Start: echo,
+		Wait: func(_ context.Context, _ DurableCall, state json.RawMessage) (json.RawMessage, error) {
+			return state, nil
+		},
+		Cancel: func(context.Context, DurableCall, json.RawMessage) error { return nil },
+	}
+	globals := Globals{
+		"idempotent": IdempotentFunction{Invoke: echo, Idempotent: idempotent},
+		"durable":    durable,
+	}
+	functions, bindings, err := globals.snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fn := functions["idempotent"]; fn.kind != "idempotent" || fn.idempotent == nil || fn.invoke == nil {
+		t.Fatalf("idempotent binding = %+v", fn)
+	}
+	if fn := functions["durable"]; fn.kind != "durable" || fn.durable.Start == nil || fn.durable.Wait == nil || fn.durable.Cancel == nil {
+		t.Fatalf("durable binding = %+v", fn)
+	}
+	kinds := make(map[string]string)
+	for _, binding := range bindings {
+		kinds[binding.Name] = binding.Kind
+	}
+	if kinds["idempotent"] != "idempotent" || kinds["durable"] != "durable" {
+		t.Fatalf("binding kinds = %+v", bindings)
+	}
+
+	for _, invalid := range []any{
+		IdempotentFunction{Invoke: echo},
+		IdempotentFunction{Idempotent: idempotent},
+		DurableFunction{Start: echo, Wait: durable.Wait},
+		DurableFunction{Start: echo, Cancel: durable.Cancel},
+	} {
+		_, _, err := (Globals{"f": invalid}).snapshot()
+		expectKind(t, err, HostFailure)
+	}
 }

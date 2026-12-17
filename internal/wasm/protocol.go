@@ -28,24 +28,40 @@ type Limits struct {
 type compileRequest struct {
 	Source         string `json:"source"`
 	MaxSourceBytes int    `json:"max_source_bytes"`
+	TypeScript     bool   `json:"typescript,omitempty"`
 }
 
 type Start struct {
-	Source string `json:"source"`
+	Source     string `json:"source"`
+	TypeScript bool   `json:"typescript,omitempty"`
 	RunOptions
 }
 
 // Binding describes one host global or namespace entry. Namespace is nil for
-// a callable function and non-nil for an object of nested bindings.
+// a callable binding and non-nil for an object of nested bindings. Kind is
+// empty or "function" for a regular callback, "idempotent" for a callback that
+// may be re-run after suspension, and "durable" for a durable function.
 type Binding struct {
 	Name      string    `json:"name"`
+	Kind      string    `json:"kind,omitempty"`
 	Namespace []Binding `json:"namespace,omitempty"`
 }
 
 type RunOptions struct {
-	Run     string    `json:"run"`
+	Run      string                    `json:"run"`
+	Globals  []Binding                 `json:"globals,omitempty"`
+	Bindings map[string]jsontext.Value `json:"bindings,omitempty"`
+	Limits   Limits                    `json:"limits"`
+}
+
+type ResumeOptions struct {
+	State   string    `json:"state"`
 	Globals []Binding `json:"globals,omitempty"`
 	Limits  Limits    `json:"limits"`
+}
+
+type SuspendOptions struct {
+	MaxBytes *int `json:"max_bytes,omitempty"`
 }
 
 // Request represents one externally tagged message (see docs/abi.md).
@@ -53,6 +69,8 @@ type RunOptions struct {
 type Request struct {
 	Start   *Start
 	Run     *RunOptions
+	Resume  *ResumeOptions
+	Suspend *SuspendOptions
 	compile *compileRequest
 	replies inputFrame
 }
@@ -95,6 +113,14 @@ func (r Request) encode() (inputFrame, error) {
 		return encodeRequest(struct {
 			Run *RunOptions `json:"run"`
 		}{r.Run})
+	case r.Resume != nil:
+		return encodeRequest(struct {
+			Resume *ResumeOptions `json:"resume"`
+		}{r.Resume})
+	case r.Suspend != nil:
+		return encodeRequest(struct {
+			Suspend *SuspendOptions `json:"suspend"`
+		}{r.Suspend})
 	case r.compile != nil:
 		return encodeRequest(struct {
 			Compile *compileRequest `json:"compile"`
@@ -115,17 +141,31 @@ func encodeRequest(req any) (inputFrame, error) {
 type Status string
 
 const (
-	compiled Status = "compiled"
-	Ready    Status = "ready"
-	Waiting  Status = "waiting"
-	Done     Status = "done"
-	Failed   Status = "failed"
+	compiled  Status = "compiled"
+	Ready     Status = "ready"
+	Waiting   Status = "waiting"
+	Done      Status = "done"
+	Failed    Status = "failed"
+	Suspended Status = "suspended"
 )
 
 type Call struct {
-	ID   uint64         `json:"id,string"`
-	Name string         `json:"name"`
-	Arg  jsontext.Value `json:"arg"`
+	ID    uint64         `json:"id,string"`
+	Name  string         `json:"name"`
+	Key   string         `json:"key"`
+	Phase string         `json:"phase"`
+	Arg   jsontext.Value `json:"arg"`
+	State jsontext.Value `json:"state,omitempty"`
+}
+
+type SuspendCall struct {
+	Key  string `json:"key"`
+	Path string `json:"path"`
+}
+
+type SuspendErrorPayload struct {
+	Message string        `json:"message"`
+	Running []SuspendCall `json:"running"`
 }
 
 type Diagnostic struct {
@@ -137,12 +177,14 @@ type Diagnostic struct {
 }
 
 type Response struct {
-	Status    Status         `json:"status"`
-	Calls     []Call         `json:"calls"`
-	Value     jsontext.Value `json:"value"`
-	Logs      []string       `json:"logs"`
-	Truncated bool           `json:"truncated"`
-	Error     *Diagnostic    `json:"error"`
+	Status       Status               `json:"status"`
+	Calls        []Call               `json:"calls"`
+	Value        jsontext.Value       `json:"value"`
+	Logs         []string             `json:"logs"`
+	Truncated    bool                 `json:"truncated"`
+	Error        *Diagnostic          `json:"error"`
+	State        string               `json:"state"`
+	SuspendError *SuspendErrorPayload `json:"suspend_error"`
 }
 
 var strictResponse = json.RejectUnknownMembers(true)
@@ -161,23 +203,48 @@ func (r *Response) decode(frame []byte) (Response, error) {
 func (r Response) valid() bool {
 	switch r.Status {
 	case compiled:
-		return r.Value == nil && r.Error == nil && r.Calls == nil && r.Logs == nil && !r.Truncated
+		return r.Value == nil && r.Error == nil && r.Calls == nil && r.Logs == nil &&
+			!r.Truncated && r.State == "" && r.SuspendError == nil
 	case Done:
-		return r.Value != nil && r.Error == nil && r.Calls == nil
+		return r.Value != nil && r.Error == nil && r.Calls == nil &&
+			r.State == "" && r.SuspendError == nil
+	case Suspended:
+		return r.State != "" && r.Value == nil && r.Error == nil && r.Calls == nil &&
+			r.Logs == nil && !r.Truncated && r.SuspendError == nil
 	case Failed:
-		if r.Value != nil || r.Error == nil || r.Calls != nil {
+		if r.Value != nil || r.Error == nil || r.Calls != nil || r.State != "" || r.SuspendError != nil {
 			return false
 		}
 		switch r.Error.Kind {
-		case "protocol", "budget", "compile", "js", "host", "trap":
+		case "protocol", "budget", "compile", "js", "host", "trap", "snapshot":
 			return true
 		}
 	case Ready, Waiting:
-		if r.Calls == nil || r.Value != nil || r.Error != nil || r.Logs != nil || r.Truncated {
+		if r.Calls == nil || r.Value != nil || r.Error != nil || r.Logs != nil ||
+			r.Truncated || r.State != "" {
 			return false
 		}
+		if r.SuspendError != nil {
+			for _, c := range r.SuspendError.Running {
+				if c.Key == "" || c.Path == "" {
+					return false
+				}
+			}
+		}
 		for _, c := range r.Calls {
-			if c.ID == 0 || c.Name == "" || c.Arg == nil {
+			if c.ID == 0 || c.Name == "" || c.Key == "" || c.Arg == nil {
+				return false
+			}
+			switch c.Phase {
+			case "call", "start":
+				if c.State != nil {
+					return false
+				}
+			case "wait", "cancel":
+				if c.State == nil {
+					return false
+				}
+			default:
 				return false
 			}
 		}

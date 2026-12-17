@@ -10,8 +10,8 @@ import (
 	"github.com/tetratelabs/wazero/experimental"
 )
 
-func (e *Engine) Compile(ctx context.Context, source string, limit int) (*Image, *Diagnostic, error) {
-	return e.prepare(ctx, &compileRequest{Source: source, MaxSourceBytes: limit})
+func (e *Engine) Compile(ctx context.Context, source string, limit int, typescript bool) (*Image, *Diagnostic, error) {
+	return e.prepare(ctx, &compileRequest{Source: source, MaxSourceBytes: limit, TypeScript: typescript})
 }
 
 // prepare runs in a private module with deterministic WASI defaults and no
@@ -82,7 +82,7 @@ func bootstrap(ctx context.Context, mod api.Module) (region, error) {
 	if err != nil {
 		return region{}, err
 	}
-	if version[0] != 5 {
+	if version[0] != 6 {
 		return region{}, fmt.Errorf("%w: unsupported ABI version %d", ErrProtocol, version[0])
 	}
 	result, err := mod.ExportedFunction("ps_bootstrap").Call(ctx)

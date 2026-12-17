@@ -6,8 +6,10 @@ package psychoscript
 import (
 	"context"
 	"encoding/json"
+	"encoding/json/jsontext"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"unicode/utf8"
 
 	"github.com/gabrielmbmb/psychoscript-go/internal/wasm"
@@ -48,8 +50,27 @@ type Runtime struct {
 	closeErr error // published by closing closed
 }
 
+type runControl struct {
+	requests   chan suspendRequest
+	suspending atomic.Bool
+}
+
+type suspendRequest struct {
+	maxBytes int
+	result   chan suspendResult
+}
+
+type suspendResult struct {
+	outcome Outcome
+	err     error
+}
+
+func newRunControl() *runControl {
+	return &runControl{requests: make(chan suspendRequest, 1)}
+}
+
 // New compiles the embedded interpreter or loads its cached native code.
-// A zero [Config] uses the defaults, including no disk cache. The context
+// A zero [Config] uses defaults, including no disk cache. The context
 // controls initialization only, not subsequent executions.
 func New(ctx context.Context, cfg Config) (*Runtime, error) {
 	if err := cfg.normalize(); err != nil {
@@ -72,46 +93,125 @@ func New(ctx context.Context, cfg Config) (*Runtime, error) {
 	}, nil
 }
 
-// Execute runs a JavaScript program body in a fresh instance. Entries in
-// globals are exposed as JavaScript globals, with nested [Namespace] values
-// becoming objects of callbacks. Pass nil for no host globals. Do not mutate
-// the maps during the initial copy. The deadline includes waiting for
-// admission and host calls.
-func (r *Runtime) Execute(ctx context.Context, source string, globals Globals) (Result, error) {
-	return r.execute(ctx, source, nil, globals)
+// Execute runs a JavaScript program body in a fresh instance. It is a
+// one-shot convenience without a suspension handle; use [Runtime.Program]
+// for resumable execution. Pass globals through
+// ExecuteOptions{RunOptions: RunOptions{Globals: ...}}.
+func (r *Runtime) Execute(ctx context.Context, source string, opts ExecuteOptions) (Result, error) {
+	outcome, err := r.runSpec(ctx, runSpec{
+		mode:    runSource,
+		source:  source,
+		globals: opts.Globals,
+		options: opts.ProgramOptions,
+	}, nil)
+	return resultFromOutcome(outcome, err)
 }
 
-// execute owns the instance until it is discarded, even on a trap.
-func (r *Runtime) execute(ctx context.Context, source string, image *wasm.Image, globals Globals) (result Result, err error) {
-	ctx, op, err := r.admit(ctx, source, globals)
+func resultFromOutcome(outcome Outcome, err error) (Result, error) {
+	if outcome.Result != nil {
+		return *outcome.Result, err
+	}
+	return Result{}, err
+}
+
+type runMode int
+
+const (
+	runSource runMode = iota
+	runCompiled
+	runResume
+)
+
+type runSpec struct {
+	mode     runMode
+	source   string
+	image    *wasm.Image
+	snapshot Snapshot
+	globals  Globals
+	options  ProgramOptions
+}
+
+func (r *Runtime) runSpec(ctx context.Context, spec runSpec, control *runControl) (outcome Outcome, err error) {
+	if ctx.Err() != nil {
+		return Outcome{}, canceled(ctx)
+	}
+	switch spec.mode {
+	case runSource:
+		if err := r.validateSource(spec.source); err != nil {
+			return Outcome{}, err
+		}
+	case runResume:
+		if len(spec.snapshot) == 0 {
+			return Outcome{}, &SnapshotError{Message: "invalid snapshot: empty state"}
+		}
+	}
+	functions, globals, err := spec.globals.snapshot()
 	if err != nil {
-		return Result{}, err
+		return Outcome{}, err
+	}
+	bindings, err := convertBindings(spec.options.Bindings)
+	if err != nil {
+		return Outcome{}, err
+	}
+	ctx, op, err := r.acquire(ctx, functions, globals)
+	if err != nil {
+		return Outcome{}, err
 	}
 	defer r.release(op)
+	runCtx, cancelRun := context.WithCancel(ctx)
 
-	instance, err := r.engine.Instantiate(ctx, image)
+	instance, err := r.engine.Instantiate(runCtx, spec.image)
 	if err != nil {
-		return Result{}, wasmError(ctx, err)
+		cancelRun()
+		return Outcome{}, wasmError(runCtx, err)
 	}
 	defer func() {
-		if closeErr := instance.Close(ctx); closeErr != nil && err == nil {
+		cancelRun()
+		if closeErr := instance.Close(context.WithoutCancel(ctx)); closeErr != nil && err == nil {
 			err = wasmError(ctx, closeErr)
 		}
 	}()
 
-	opts := wasm.RunOptions{
-		Run:     strconv.FormatUint(op.id, 10),
-		Globals: op.globals,
-		Limits:  r.cfg.guestLimits(),
+	limits := r.cfg.guestLimits()
+	runID := spec.options.RunID
+	if runID == "" {
+		runID = strconv.FormatUint(op.id, 10)
 	}
 	var req wasm.Request
-	if image == nil {
-		req.Start = &wasm.Start{Source: source, RunOptions: opts}
-	} else {
+	switch spec.mode {
+	case runSource:
+		opts := wasm.RunOptions{
+			Run:      runID,
+			Globals:  op.globals,
+			Bindings: bindings,
+			Limits:   limits,
+		}
+		req.Start = &wasm.Start{
+			Source:     spec.source,
+			RunOptions: opts,
+			TypeScript: spec.options.TypeScript,
+		}
+	case runCompiled:
+		opts := wasm.RunOptions{
+			Run:      runID,
+			Globals:  op.globals,
+			Bindings: bindings,
+			Limits:   limits,
+		}
 		req.Run = &opts
+	case runResume:
+		req.Resume = &wasm.ResumeOptions{
+			State:   string(spec.snapshot),
+			Globals: op.globals,
+			Limits:  limits,
+		}
 	}
-	scheduler := newScheduler(r.cfg, op.functions, r.hostSlots)
-	return scheduler.run(ctx, instance, req)
+	scheduler := newScheduler(r.cfg, op.functions, r.hostSlots, control)
+	result, schedulerErr := scheduler.run(runCtx, instance, req)
+	if schedulerErr != nil && result.Result == nil {
+		result.Result = &Result{Stats: scheduler.stats}
+	}
+	return result, schedulerErr
 }
 
 type operation struct {
@@ -121,40 +221,50 @@ type operation struct {
 	globals   []wasm.Binding
 }
 
-// Compile and both execution paths share deadlines, shutdown registration
-// and the same finite pool of slots. Snapshot callbacks before queueing.
-func (r *Runtime) admit(ctx context.Context, source string, globals Globals) (context.Context, operation, error) {
+// acquire takes the operation deadline, shutdown registration and a run slot.
+// Callbacks are already snapshotted before admission.
+func (r *Runtime) acquire(ctx context.Context, functions functionSet, globals []wasm.Binding) (context.Context, operation, error) {
+	if ctx.Err() != nil {
+		return nil, operation{}, canceled(ctx)
+	}
 	ctx, cancel := context.WithTimeout(ctx, r.cfg.Timeout)
 	id, err := r.register(cancel)
 	if err != nil {
 		cancel()
 		return nil, operation{}, err
 	}
-	registry, bindings, err := r.validate(ctx, source, globals)
-	if err == nil {
-		select {
-		case r.runSlots <- struct{}{}:
-			return ctx, operation{id: id, cancel: cancel, functions: registry, globals: bindings}, nil
-		case <-ctx.Done():
-			err = canceled(ctx)
-		}
+	select {
+	case r.runSlots <- struct{}{}:
+		return ctx, operation{id: id, cancel: cancel, functions: functions, globals: globals}, nil
+	case <-ctx.Done():
+		cancel()
+		r.unregister(id)
+		return nil, operation{}, canceled(ctx)
 	}
-	cancel()
-	r.unregister(id)
-	return nil, operation{}, err
 }
 
-func (r *Runtime) validate(ctx context.Context, source string, globals Globals) (functionSet, []wasm.Binding, error) {
-	if ctx.Err() != nil {
-		return nil, nil, canceled(ctx)
-	}
+func (r *Runtime) validateSource(source string) error {
 	if len(source) > r.cfg.SourceBytes {
-		return nil, nil, fail(Budget, "source limit exceeded")
+		return fail(Budget, "source limit exceeded")
 	}
 	if !utf8.ValidString(source) {
-		return nil, nil, fail(Compile, "invalid UTF-8 source")
+		return fail(Compile, "invalid UTF-8 source")
 	}
-	return globals.snapshot()
+	return nil
+}
+
+func convertBindings(bindings map[string]json.RawMessage) (map[string]jsontext.Value, error) {
+	if len(bindings) == 0 {
+		return nil, nil
+	}
+	converted := make(map[string]jsontext.Value, len(bindings))
+	for name, value := range bindings {
+		if !json.Valid(value) {
+			return nil, fail(Compile, "invalid binding JSON")
+		}
+		converted[name] = jsontext.Value(append([]byte(nil), value...))
+	}
+	return converted, nil
 }
 
 func (r *Runtime) release(op operation) {

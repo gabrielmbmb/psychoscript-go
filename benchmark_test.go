@@ -59,7 +59,7 @@ func BenchmarkExecute(b *testing.B) {
 		b.Run(tc.name, func(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
-				result, err := r.Execute(b.Context(), tc.source, functions)
+				result, err := r.Execute(b.Context(), tc.source, execOpts(functions))
 				if err != nil {
 					b.Fatal(err)
 				}
@@ -81,7 +81,7 @@ func BenchmarkExecute(b *testing.B) {
 		b.Run(tc.name, func(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
-				result, err := r.Execute(b.Context(), tc.source, nil)
+				result, err := r.Execute(b.Context(), tc.source, execOpts(nil))
 				if err != nil || string(result.Value) != tc.want {
 					b.Fatalf("want %s, got %s: %v", tc.want, result.Value, err)
 				}
@@ -93,7 +93,7 @@ func BenchmarkExecute(b *testing.B) {
 		b.ReportAllocs()
 		b.RunParallel(func(pb *testing.PB) {
 			for pb.Next() {
-				result, err := r.Execute(b.Context(), "return 6 * 7", functions)
+				result, err := r.Execute(b.Context(), "return 6 * 7", execOpts(functions))
 				if err != nil || string(result.Value) != "42" {
 					b.Errorf("unexpected result: %s, %v", result.Value, err)
 					return
@@ -112,7 +112,7 @@ func BenchmarkExecute(b *testing.B) {
 			var local []time.Duration
 			for pb.Next() {
 				start := time.Now()
-				result, err := r.Execute(b.Context(), source, functions)
+				result, err := r.Execute(b.Context(), source, execOpts(functions))
 				local = append(local, time.Since(start))
 				if err != nil || string(result.Value) != "6" {
 					b.Errorf("unexpected result: %s, %v", result.Value, err)
@@ -151,7 +151,7 @@ func BenchmarkScaling(b *testing.B) {
 		{"Callbacks", `const a=await Promise.all([echo(12),echo(13),echo(17)]);
             return await echo(a[0]+a[1]+a[2])`},
 	} {
-		p, err := r.Compile(b.Context(), tc.source)
+		p, err := r.Compile(b.Context(), tc.source, CompileOptions{})
 		if err != nil {
 			b.Fatal(err)
 		}
@@ -165,7 +165,7 @@ func BenchmarkScaling(b *testing.B) {
 					wg.Go(func() {
 						for j := i; j < b.N; j += workers {
 							start := time.Now()
-							res, err := p.Execute(b.Context(), f)
+							res, err := p.Execute(b.Context(), execOpts(f))
 							samples[j] = time.Since(start)
 							if err != nil || string(res.Value) != "42" {
 								b.Errorf("got %s, %v", res.Value, err)
@@ -209,7 +209,7 @@ func BenchmarkPayload(b *testing.B) {
 			source := "return await echo(" + tc.expr + ")"
 			b.ReportAllocs()
 			for b.Loop() {
-				got, err := r.Execute(b.Context(), source, f)
+				got, err := r.Execute(b.Context(), source, execOpts(f))
 				if err != nil || !bytes.Equal(got.Value, want) {
 					b.Fatalf("wrong result (length %d): %v", len(got.Value), err)
 				}

@@ -14,6 +14,9 @@ import (
 
 func newRuntime(t testing.TB, cfg Config) *Runtime {
 	t.Helper()
+	if cfg.CompilationCacheDir == "" {
+		cfg.CompilationCacheDir = testCompilationCacheDir
+	}
 	r, err := New(t.Context(), cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -26,8 +29,16 @@ func newRuntime(t testing.TB, cfg Config) *Runtime {
 	return r
 }
 
-func echo(_ context.Context, arg json.RawMessage) (json.RawMessage, error) {
+func echo(_ context.Context, _ Call, arg json.RawMessage) (json.RawMessage, error) {
 	return arg, nil
+}
+
+func execOpts(globals Globals) ExecuteOptions {
+	if globals == nil {
+		return ExecuteOptions{}
+	}
+	runOpts := RunOptions{Globals: globals}
+	return ExecuteOptions{RunOptions: runOpts}
 }
 
 func expectKind(t *testing.T, err error, want Kind) {
@@ -39,7 +50,7 @@ func expectKind(t *testing.T, err error, want Kind) {
 
 func expect(t *testing.T, r *Runtime, source string, functions Globals, want string) Result {
 	t.Helper()
-	result, err := r.Execute(t.Context(), source, functions)
+	result, err := r.Execute(t.Context(), source, execOpts(functions))
 	if err != nil || string(result.Value) != want {
 		t.Fatalf("%s: want %s, got %.100s: %v", source, want, result.Value, err)
 	}
@@ -99,7 +110,7 @@ func TestExecute(t *testing.T) {
 		expect(t, r, "return typeof echo", nil, `"undefined"`)
 	})
 	t.Run("namespaces", func(t *testing.T) {
-		echo := func(_ context.Context, arg json.RawMessage) (json.RawMessage, error) {
+		echo := func(_ context.Context, _ Call, arg json.RawMessage) (json.RawMessage, error) {
 			return arg, nil
 		}
 		globals := Globals{
@@ -111,7 +122,7 @@ func TestExecute(t *testing.T) {
 		expect(t, r, `return [await tools.echo(1), await tools.deep.read("x"), typeof tools.missing]`, globals, `[1,"x","undefined"]`)
 	})
 	t.Run("zero arguments", func(t *testing.T) {
-		globals := Globals{"f": func(_ context.Context, arg json.RawMessage) (json.RawMessage, error) {
+		globals := Globals{"f": func(_ context.Context, _ Call, arg json.RawMessage) (json.RawMessage, error) {
 			return arg, nil
 		}}
 		expect(t, r, "return await f()", globals, "null")
@@ -120,11 +131,11 @@ func TestExecute(t *testing.T) {
 	})
 	t.Run("fresh providers", func(t *testing.T) {
 		const src = "return crypto.randomUUID()"
-		one, err := r.Execute(t.Context(), src, nil)
+		one, err := r.Execute(t.Context(), src, execOpts(nil))
 		if err != nil {
 			t.Fatal(err)
 		}
-		two, err := r.Execute(t.Context(), src, nil)
+		two, err := r.Execute(t.Context(), src, execOpts(nil))
 		if err != nil || string(one.Value) == string(two.Value) {
 			t.Fatalf("repeated randomness or error: %v", err)
 		}
@@ -147,7 +158,7 @@ func TestExecute(t *testing.T) {
 		expect(t, r, src, functions, string(want))
 	})
 	t.Run("reply batch across frame limit", func(t *testing.T) {
-		functions := Globals{"big": func(_ context.Context, arg json.RawMessage) (json.RawMessage, error) {
+		functions := Globals{"big": func(_ context.Context, _ Call, arg json.RawMessage) (json.RawMessage, error) {
 			return json.Marshal(strings.Repeat(string(arg), 600000))
 		}}
 		expect(t, r, `const [a,b]=await Promise.all([big(1),big(2)]);return [a.length,b.length,a[0],b[0]]`, functions, `[600000,600000,"1","2"]`)
@@ -163,7 +174,7 @@ func TestExecute(t *testing.T) {
 		}
 	})
 	t.Run("diagnostics", func(t *testing.T) {
-		_, err := r.Execute(t.Context(), "\nreturn )", nil)
+		_, err := r.Execute(t.Context(), "\nreturn )", execOpts(nil))
 		e, ok := errors.AsType[*Error](err)
 		if !ok || e.Kind != Compile || e.Line != 2 || e.Column == 0 || e.Code == "" {
 			t.Fatalf("expected compile diagnostic at line 2, got %v", err)
@@ -175,7 +186,7 @@ func TestExecute(t *testing.T) {
 			"return unlisted(1)",
 			"return await new Promise(()=>{})",
 		} {
-			_, err := r.Execute(t.Context(), source, functions)
+			_, err := r.Execute(t.Context(), source, execOpts(functions))
 			expectKind(t, err, JavaScript)
 		}
 	})
@@ -194,7 +205,7 @@ func TestExecute(t *testing.T) {
 		for i := range 16 {
 			wg.Go(func() {
 				source := fmt.Sprintf("return await echo(%d)", i)
-				result, err := r.Execute(t.Context(), source, functions)
+				result, err := r.Execute(t.Context(), source, execOpts(functions))
 				if err != nil || string(result.Value) != fmt.Sprint(i) {
 					t.Errorf("%d: %s %v", i, result.Value, err)
 				}
@@ -205,7 +216,7 @@ func TestExecute(t *testing.T) {
 	t.Run("cpu deadline", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Millisecond)
 		defer cancel()
-		result, err := r.Execute(ctx, "while(true){}", nil)
+		result, err := r.Execute(ctx, "while(true){}", execOpts(nil))
 		if !errors.Is(err, context.DeadlineExceeded) || result.Stats.Exchanges == 0 {
 			t.Fatalf("%+v %v", result.Stats, err)
 		}
@@ -218,24 +229,24 @@ func testHostFailures(t *testing.T, r *Runtime) {
 		name string
 		fn   Function
 	}{
-		{"error", func(context.Context, json.RawMessage) (json.RawMessage, error) {
+		{"error", func(context.Context, Call, json.RawMessage) (json.RawMessage, error) {
 			return nil, errors.New("private")
 		}},
-		{"panic", func(context.Context, json.RawMessage) (json.RawMessage, error) {
+		{"panic", func(context.Context, Call, json.RawMessage) (json.RawMessage, error) {
 			panic("private")
 		}},
-		{"Goexit", func(context.Context, json.RawMessage) (json.RawMessage, error) {
+		{"Goexit", func(context.Context, Call, json.RawMessage) (json.RawMessage, error) {
 			runtime.Goexit()
 			return nil, nil
 		}},
-		{"invalid JSON", func(context.Context, json.RawMessage) (json.RawMessage, error) {
+		{"invalid JSON", func(context.Context, Call, json.RawMessage) (json.RawMessage, error) {
 			return json.RawMessage("not json"), nil
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			functions := Globals{"f": tc.fn}
 			expect(t, r, `try { await f(null) } catch(e) { return e.message }`, functions, `"host function failed"`)
-			_, err := r.Execute(t.Context(), "return await f(null)", functions)
+			_, err := r.Execute(t.Context(), "return await f(null)", execOpts(functions))
 			expectKind(t, err, HostFailure)
 			if e, ok := errors.AsType[*Error](err); !ok || e.Code != "HostError" {
 				t.Fatalf("expected HostError diagnostic, got %+v", e)
@@ -252,11 +263,11 @@ func testHostFailures(t *testing.T, r *Runtime) {
 			"wrapped": fmt.Errorf("outer: %w", HostError{Message: "safe detail"}),
 		} {
 			t.Run(name, func(t *testing.T) {
-				functions := Globals{"f": func(context.Context, json.RawMessage) (json.RawMessage, error) {
+				functions := Globals{"f": func(context.Context, Call, json.RawMessage) (json.RawMessage, error) {
 					return nil, hostErr
 				}}
 				expect(t, r, `try { await f() } catch(e) { return e.message }`, functions, `"safe detail"`)
-				_, err := r.Execute(t.Context(), "return await f()", functions)
+				_, err := r.Execute(t.Context(), "return await f()", execOpts(functions))
 				expectKind(t, err, HostFailure)
 				if !strings.Contains(err.Error(), "safe detail") {
 					t.Fatalf("unexpected error: %v", err)
@@ -265,7 +276,7 @@ func testHostFailures(t *testing.T, r *Runtime) {
 		}
 		t.Run("escaped message", func(t *testing.T) {
 			message := "line 1\n\"quoted\" λ"
-			functions := Globals{"f": func(context.Context, json.RawMessage) (json.RawMessage, error) {
+			functions := Globals{"f": func(context.Context, Call, json.RawMessage) (json.RawMessage, error) {
 				return nil, HostError{Message: message}
 			}}
 			want, err := json.Marshal(message)
@@ -300,7 +311,7 @@ func TestLimits(t *testing.T) {
 		{"uncatchable budget", "try { await f(123456) } catch(e) { return 1 }"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := r.Execute(t.Context(), tc.source, Globals{"f": echo})
+			_, err := r.Execute(t.Context(), tc.source, execOpts(Globals{"f": echo}))
 			expectKind(t, err, Budget)
 		})
 	}
@@ -313,7 +324,7 @@ func TestLimits(t *testing.T) {
 	t.Run("trap recovery", func(t *testing.T) {
 		// The transient must exceed the entire 192-page linear memory,
 		// independently of how much space is reserved for the guest stack.
-		_, err := r.Execute(t.Context(), "return 'a'.repeat(16*1024*1024).length", nil)
+		_, err := r.Execute(t.Context(), "return 'a'.repeat(16*1024*1024).length", execOpts(nil))
 		expectKind(t, err, Trap)
 		expect(t, r, "return 42", nil, "42")
 	})
@@ -323,7 +334,7 @@ func TestShutdown(t *testing.T) {
 	r := newRuntime(t, Config{CompileWorkers: 2, MaxConcurrent: 1, MaxParallel: 1})
 	done := make(chan error, 1)
 	run := func(ctx context.Context, fn Function) {
-		_, err := r.Execute(ctx, "return await f(1)", Globals{"f": fn})
+		_, err := r.Execute(ctx, "return await f(1)", execOpts(Globals{"f": fn}))
 		done <- err
 	}
 
@@ -331,7 +342,7 @@ func TestShutdown(t *testing.T) {
 		started, release, stopped := make(chan struct{}), make(chan struct{}), make(chan struct{})
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
-		go run(ctx, func(context.Context, json.RawMessage) (json.RawMessage, error) {
+		go run(ctx, func(context.Context, Call, json.RawMessage) (json.RawMessage, error) {
 			close(started)
 			<-release
 			close(stopped)
@@ -350,7 +361,7 @@ func TestShutdown(t *testing.T) {
 	})
 
 	entered, exited := make(chan struct{}), make(chan struct{})
-	go run(t.Context(), func(ctx context.Context, _ json.RawMessage) (json.RawMessage, error) {
+	go run(t.Context(), func(ctx context.Context, _ Call, _ json.RawMessage) (json.RawMessage, error) {
 		close(entered)
 		<-ctx.Done()
 		close(exited)
@@ -367,7 +378,7 @@ func TestShutdown(t *testing.T) {
 			}
 		})
 		wg.Go(func() {
-			_, err := r.Execute(t.Context(), "return 42", nil)
+			_, err := r.Execute(t.Context(), "return 42", execOpts(nil))
 			if !errors.Is(err, context.Canceled) && !errors.Is(err, ErrClosed) {
 				t.Errorf("concurrent start: %v", err)
 			}
@@ -378,7 +389,7 @@ func TestShutdown(t *testing.T) {
 	if err := receive(t, done); !errors.Is(err, context.Canceled) {
 		t.Fatal(err)
 	}
-	if _, err := r.Execute(t.Context(), "return 42", nil); !errors.Is(err, ErrClosed) {
+	if _, err := r.Execute(t.Context(), "return 42", execOpts(nil)); !errors.Is(err, ErrClosed) {
 		t.Fatal(err)
 	}
 }

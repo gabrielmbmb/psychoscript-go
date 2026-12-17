@@ -12,8 +12,8 @@ import (
 
 func TestSchedulerPermissions(t *testing.T) {
 	cfg := Config{MaxCalls: 8, MaxPending: 8, HostBytes: 128}
-	s := newScheduler(cfg, functionSet{"f": echo}, nil)
-	call := wasm.Call{ID: 1, Name: "f", Arg: json.RawMessage("1")}
+	s := newScheduler(cfg, functionSet{"f": hostFunction{invoke: echo}}, nil, nil)
+	call := wasm.Call{ID: 1, Name: "f", Key: "run:1", Phase: "call", Arg: json.RawMessage("1")}
 	if err := s.enqueue([]wasm.Call{call}); err != nil {
 		t.Fatal(err)
 	}
@@ -27,7 +27,7 @@ func TestReadyReplies(t *testing.T) {
 	// Preload only the completions that are immediately available. No call
 	// should wait for a later completion or send a partial oversized batch.
 	const n = 10
-	s := newScheduler(Config{HostBytes: 2 * wasm.FrameLimit, Depth: 32}, nil, nil)
+	s := newScheduler(Config{HostBytes: 2 * wasm.FrameLimit, Depth: 32}, nil, nil, nil)
 	s.batch = new(wasm.Replies)
 	s.replies = make(chan completion, n)
 	s.running = n
@@ -58,7 +58,7 @@ func TestReadyReplies(t *testing.T) {
 }
 
 func TestDeferredReplyBudget(t *testing.T) {
-	s := newScheduler(Config{HostBytes: 1, Depth: 32}, nil, nil)
+	s := newScheduler(Config{HostBytes: 1, Depth: 32}, nil, nil, nil)
 	s.batch = new(wasm.Replies)
 	s.replies = make(chan completion, 2)
 	s.running = 2
@@ -72,7 +72,7 @@ func TestDeferredReplyBudget(t *testing.T) {
 }
 
 func TestSchedulerNoWakeSource(t *testing.T) {
-	s := newScheduler(Config{}, nil, nil)
+	s := newScheduler(Config{}, nil, nil, nil)
 	_, err := s.next(t.Context(), false)
 	expectKind(t, err, Protocol)
 }
@@ -82,7 +82,7 @@ func TestSchedulerNoWakeSource(t *testing.T) {
 func testReverse(t *testing.T, r *Runtime) {
 	both := make(chan string, 2)
 	release, third := make(chan struct{}), make(chan struct{})
-	fn := func(ctx context.Context, arg json.RawMessage) (json.RawMessage, error) {
+	fn := func(ctx context.Context, _ Call, arg json.RawMessage) (json.RawMessage, error) {
 		wait := release
 		switch string(arg) {
 		case "1":
@@ -107,7 +107,7 @@ func testReverse(t *testing.T, r *Runtime) {
 	functions := Globals{"f": fn}
 	done := make(chan error, 1)
 	go func() {
-		result, err := r.Execute(t.Context(), source, functions)
+		result, err := r.Execute(t.Context(), source, execOpts(functions))
 		if err == nil && string(result.Value) != "[1,2]" {
 			err = fmt.Errorf("unexpected result order: %s", result.Value)
 		}
@@ -132,13 +132,13 @@ func testLoserCleanup(t *testing.T, r *Runtime) {
 	} {
 		started, stopped := make(chan struct{}), make(chan struct{})
 		functions := Globals{
-			"slow": func(ctx context.Context, _ json.RawMessage) (json.RawMessage, error) {
+			"slow": func(ctx context.Context, _ Call, _ json.RawMessage) (json.RawMessage, error) {
 				close(started)
 				<-ctx.Done()
 				close(stopped)
 				return nil, ctx.Err()
 			},
-			"fast": func(ctx context.Context, arg json.RawMessage) (json.RawMessage, error) {
+			"fast": func(ctx context.Context, _ Call, arg json.RawMessage) (json.RawMessage, error) {
 				select {
 				case <-started:
 					return arg, nil

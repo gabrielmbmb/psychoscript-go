@@ -21,11 +21,11 @@ func TestCompilationCache(t *testing.T) {
 		r := newRuntime(t, Config{CompilationCacheDir: args[1], MemoryPages: 192})
 		expect(t, r, "return typeof f", nil, `"undefined"`)
 		p := mustCompile(t, r, "return await f(42)")
-		got, err := p.Execute(t.Context(), Globals{"f": echo})
+		got, err := p.Execute(t.Context(), execOpts(Globals{"f": echo}))
 		if err != nil || string(got.Value) != "42" {
 			t.Fatalf("cached program: %s %v", got.Value, err)
 		}
-		_, err = r.Execute(t.Context(), "return 'x'.repeat(16*1024*1024).length", nil)
+		_, err = r.Execute(t.Context(), "return 'x'.repeat(16*1024*1024).length", execOpts(nil))
 		expectKind(t, err, Trap)
 		expect(t, r, "return 6*7", nil, "42")
 		return
