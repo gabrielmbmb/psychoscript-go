@@ -461,7 +461,12 @@ func TestProgramBindingsAndTypeScript(t *testing.T) {
 		t.Fatalf("typescript result = %+v, %v", result, err)
 	}
 
-	script, err := r.Compile(t.Context(), `const answer: number = 41; return answer + 1`, CompileOptions{TypeScript: true})
+	// A type-only default export must be erased, not treated as a runtime module export.
+	script, err := r.Compile(t.Context(), `
+		export default interface Input { answer: number }
+		const input: Input = { answer: 41 }
+		return input.answer + 1
+	`, CompileOptions{TypeScript: true})
 	if err != nil {
 		t.Fatal(err)
 	}

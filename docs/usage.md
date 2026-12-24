@@ -114,7 +114,7 @@ resumed := rt2.Resume(outcome.Suspended.State)
 final, err := resumed.Run(ctx, ps.RunOptions{Globals: globals})
 ```
 
-- `Snapshot` bytes are opaque, build-pinned JSON. They are validated when the resumed `Run` starts.
+- `Snapshot` bytes are opaque, build-pinned JSON. They are validated when the resumed `Run` starts. Before upgrading the interpreter, finish suspended runs or keep the old build available to resume them.
 - Invalid, truncated, cross-build, or mismatched-globals snapshots return `*ps.SnapshotError`.
 - Snapshot limits and consumed active time are restored from the snapshot.
 - The same host-globals shape must be provided on resume. Pending durable calls must still resolve to a `DurableFunction` at the same path.

@@ -1,7 +1,7 @@
 # Vendored psychoscript
 
-Source: https://github.com/anomalyco/psychoscript at commit
-`0dec2e3196072e559439b90e69416b3b641874e3` (crate `psychoscript` 0.9.0).
+Source: [PsychoScript v0.21.0](https://github.com/anomalyco/psychoscript/tree/v0.21.0) at commit
+`430022e57b26604c9ea329e3c05abd0f8b3e83ba` (Rust crate `psychoscript` 0.10.3).
 
 Local patch:
 

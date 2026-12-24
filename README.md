@@ -1,6 +1,6 @@
 # psychoscript-go
 
-Go bindings for [psychoscript](https://github.com/anomalyco/psychoscript), the original Rust JavaScript interpreter. The library embeds `psychoscript` as WebAssembly and runs it in-process with [wazero](https://github.com/tetratelabs/wazero). Your Go binary runs offline without CGO, Rust or Node.js.
+Go bindings for [PsychoScript v0.21.0](https://github.com/anomalyco/psychoscript/releases/tag/v0.21.0), using the [vendored Rust interpreter](internal/bridge/upstream/psychoscript/VENDORED.md) (crate `psychoscript` 0.10.3). The library embeds `psychoscript` as WebAssembly and runs it in-process with [wazero](https://github.com/tetratelabs/wazero). Your Go binary runs offline without CGO, Rust or Node.js.
 
 ## Install
 

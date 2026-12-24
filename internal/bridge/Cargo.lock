@@ -700,7 +700,7 @@ dependencies = [
 
 [[package]]
 name = "psychoscript"
-version = "0.9.0"
+version = "0.10.3"
 dependencies = [
  "hashbrown",
  "icu_locale_core",
