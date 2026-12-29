@@ -53,7 +53,7 @@ func main() {
 }
 ```
 
-Reuse the runtime across calls. Each execution gets fresh JavaScript state and no direct access to the filesystem, network or environment. [Resource limits](docs/usage.md#limits) apply by default.
+Reuse the runtime across calls. Each execution gets fresh JavaScript state and no direct access to the filesystem, network or environment. [Resource limits](docs/usage.md#limits) apply by default. The embedded interpreter is gzip-compressed and decompressed once per process; see [binary size](docs/wasm.md#consumer-binary-size) for build flags and measurements.
 
 Scripts can also be compiled once, run as one-shot resumable [Programs](docs/usage.md#resumable-programs), suspended to an opaque snapshot, and resumed later in the same or another process built with the same WASM artifact. Host callbacks can be idempotent or durable across suspension.
 

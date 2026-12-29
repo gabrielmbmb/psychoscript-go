@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"maps"
-	"regexp"
 	"slices"
 	"sync/atomic"
 
@@ -93,7 +92,25 @@ const (
 	maxNamespaceDepth = 32
 )
 
-var identifier = regexp.MustCompile(`^[a-zA-Z_$][a-zA-Z0-9_$]{0,127}$`)
+// validIdentifier reports whether name is an ASCII JavaScript identifier that
+// can be used as a global path segment: one to 128 letters, digits, '_' or
+// '$', not starting with a digit. Checking bytes by hand avoids linking regexp
+// into every consumer binary; the compiled package costs about 240 KiB.
+func validIdentifier(name string) bool {
+	if len(name) == 0 || len(name) > 128 {
+		return false
+	}
+	for i := range len(name) {
+		c := name[i]
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c == '_', c == '$':
+		case i > 0 && c >= '0' && c <= '9':
+		default:
+			return false
+		}
+	}
+	return true
+}
 
 func reserved(name string) bool {
 	switch name {
@@ -192,7 +209,7 @@ func snapshotNamespace(entries map[string]any, prefix string, depth int, functio
 	names := slices.Sorted(maps.Keys(entries))
 	bindings := make([]wasm.Binding, 0, len(names))
 	for _, name := range names {
-		if !identifier.MatchString(name) || reserved(name) {
+		if !validIdentifier(name) || reserved(name) {
 			return nil, fail(HostFailure, "invalid global name")
 		}
 		path := name

@@ -8,6 +8,23 @@ import (
 	"testing"
 )
 
+func TestValidIdentifier(t *testing.T) {
+	for _, name := range []string{
+		"a", "$", "_", "a1", "a_$9", "Tools", strings.Repeat("x", 128),
+	} {
+		if !validIdentifier(name) {
+			t.Errorf("validIdentifier(%q) = false", name)
+		}
+	}
+	for _, name := range []string{
+		"", "1", "1a", "-", "a-b", "a.b", "a b", "a\n", "é", strings.Repeat("x", 129),
+	} {
+		if validIdentifier(name) {
+			t.Errorf("validIdentifier(%q) = true", name)
+		}
+	}
+}
+
 func TestGlobals(t *testing.T) {
 	globals := Globals{
 		"echo": echo,

@@ -4,11 +4,14 @@ package wasm
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/rand"
 	_ "embed"
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"sync"
 
 	"github.com/tetratelabs/wazero"
@@ -17,8 +20,58 @@ import (
 	"github.com/tetratelabs/wazero/imports/wasi_snapshot_preview1"
 )
 
-//go:embed psychoscript.wasm
-var artifact []byte
+// The interpreter is embedded compressed so the Go binary pays about 1.9 MiB
+// instead of 6.1 MiB for the artifact. It is decompressed at most once per
+// process, on the first NewEngine, and the same bytes are shared by every
+// Engine. gzip's CRC32 and length trailer reject a corrupt copy; build-time
+// checks pin the uncompressed digest (see Makefile verify and docs/wasm.md).
+//
+//go:embed psychoscript.wasm.gz
+var compressedArtifact []byte
+
+const maxArtifactBytes = 64 << 20
+
+var (
+	artifactOnce sync.Once
+	decompressed []byte
+	artifactErr  error
+)
+
+func loadArtifact() ([]byte, error) {
+	artifactOnce.Do(func() { decompressed, artifactErr = decompressArtifact(compressedArtifact) })
+	return decompressed, artifactErr
+}
+
+// decompressArtifact allocates the exact output size from the gzip trailer and
+// verifies the stream to EOF, where compress/gzip checks the CRC32 and length.
+func decompressArtifact(src []byte) ([]byte, error) {
+	if len(src) < 18 { // minimum gzip header plus trailer
+		return nil, errors.New("compressed WASM is truncated")
+	}
+	size := binary.LittleEndian.Uint32(src[len(src)-4:]) // gzip ISIZE
+	if size == 0 || size > maxArtifactBytes {
+		return nil, fmt.Errorf("compressed WASM declares %d bytes", size)
+	}
+	reader, err := gzip.NewReader(bytes.NewReader(src))
+	if err != nil {
+		return nil, err
+	}
+	reader.Multistream(false)
+	out := make([]byte, size)
+	if _, err := io.ReadFull(reader, out); err != nil {
+		_ = reader.Close()
+		return nil, err
+	}
+	var extra [1]byte
+	if n, err := reader.Read(extra[:]); n != 0 || err != io.EOF {
+		_ = reader.Close()
+		return nil, errors.New("compressed WASM size mismatch")
+	}
+	if err := reader.Close(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
 
 // Engine shares compiled code and immutable configuration, never live instances.
 type Engine struct {
@@ -36,12 +89,16 @@ type Engine struct {
 }
 
 func NewEngine(ctx context.Context, memoryPages uint32, compileWorkers int, cacheDir string) (*Engine, error) {
+	artifact, err := loadArtifact()
+	if err != nil {
+		return nil, fmt.Errorf("decompress embedded WASM: %w", err)
+	}
 	runtime, cache, err := newRuntime(ctx, memoryPages, cacheDir)
 	if err != nil {
 		return nil, err
 	}
 	engine := &Engine{runtime: runtime, cache: cache, memory: make(memoryPool, maxIdleBuffers)}
-	engine.module, err = compile(experimental.WithCompilationWorkers(ctx, compileWorkers), runtime)
+	engine.module, err = compile(experimental.WithCompilationWorkers(ctx, compileWorkers), runtime, artifact)
 	if err != nil && cache != nil {
 		err = fmt.Errorf("compile embedded WASM with cache %q: %w", cacheDir, err)
 	}
@@ -71,7 +128,7 @@ func (e *Engine) Close(ctx context.Context) error {
 	return err
 }
 
-func compile(ctx context.Context, runtime wazero.Runtime) (wazero.CompiledModule, error) {
+func compile(ctx context.Context, runtime wazero.Runtime, artifact []byte) (wazero.CompiledModule, error) {
 	if _, err := wasi_snapshot_preview1.Instantiate(ctx, runtime); err != nil {
 		return nil, err
 	}

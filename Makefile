@@ -1,6 +1,7 @@
 WASM := internal/wasm/psychoscript.wasm
+WASMGZ := $(WASM).gz
 
-.PHONY: wasm verify test lint rust race bench fuzz consumer
+.PHONY: wasm wasm-gz verify test lint rust race bench fuzz consumer
 
 wasm:
 	# Normalize standard library paths whether or not rust-src is installed.
@@ -18,9 +19,14 @@ wasm:
 		cargo build --locked --release --target wasm32-wasip1
 	install -m 644 internal/bridge/target/wasm32-wasip1/release/ps_bridge.wasm $(WASM)
 	shasum -a 256 $(WASM) > $(WASM).sha256
+	gzip -9 -n -c $(WASM) > $(WASMGZ)
+
+wasm-gz:
+	gzip -9 -n -c $(WASM) > $(WASMGZ)
 
 verify:
 	shasum -a 256 -c $(WASM).sha256
+	gzip -dc $(WASMGZ) | cmp - $(WASM)
 	CGO_ENABLED=0 go test -run '^TestReactor$$' -v ./internal/wasm
 
 test:

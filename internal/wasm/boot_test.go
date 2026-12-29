@@ -13,7 +13,11 @@ import (
 // Fail closed on a linker change that adds hidden per-instance globals.
 // Wazero validates the module, but only exposes exported globals to Go.
 func testBootImage(t *testing.T, engine *Engine) {
-	for sections := artifact[8:]; len(sections) > 0; {
+	embedded, err := loadArtifact()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for sections := embedded[8:]; len(sections) > 0; {
 		id := sections[0]
 		size, n := binary.Uvarint(sections[1:])
 		if n <= 0 || size > uint64(len(sections)-1-n) {

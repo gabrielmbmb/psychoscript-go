@@ -58,6 +58,10 @@ rt, err := ps.New(ctx, ps.Config{
 
 The cache stores compiled interpreter code only: no JavaScript source, program bytecode, callbacks or VM state. Treat the cache like an executable; use a trusted private directory. `New` reports cache errors instead of silently ignoring them.
 
+### Binary size
+
+The library embeds a gzip-compressed copy of the interpreter (about 1.9 MiB instead of 6.1 MiB) and decompresses it once per process on the first `New`. Decompression takes about 20 ms and one 6.1 MiB heap buffer; later runtimes and executions in the same process reuse it. Build your application with `-trimpath -ldflags="-s -w"` to drop DWARF and symbol tables, which saves several more MiB. [Consumer binary size](wasm.md#consumer-binary-size) lists measurements and the alternatives that were tested.
+
 ## Resumable programs
 
 `Runtime.Program` returns a lazy one-run `*Program`:
